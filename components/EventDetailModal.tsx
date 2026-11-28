@@ -60,6 +60,7 @@ export function EventDetailModal({
   useEffect(() => {
     if (!event) {
       initializedEventIdRef.current = null;
+      setIsBusy(false);
       return;
     }
     if (initializedEventIdRef.current === event.id) return;
@@ -67,6 +68,7 @@ export function EventDetailModal({
 
     setIsEditing(false);
     setConfirmDelete(false);
+    setIsBusy(false);
     setError('');
     setTitle(event.title);
     if (event.isAllDay) {
@@ -153,6 +155,7 @@ export function EventDetailModal({
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Failed to delete event');
+    } finally {
       setIsBusy(false);
     }
   };

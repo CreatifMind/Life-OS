@@ -45,11 +45,15 @@ export function EditReminderModal({
   }, []);
 
   useEffect(() => {
-    if (!reminder) return;
+    if (!reminder) {
+      setIsSaving(false);
+      return;
+    }
     setTitle(reminder.title);
     setDueDate(toLocalDateInput(reminder.dueDate));
     setDueTime(toLocalTimeInput(reminder.dueDate));
     setNotes(reminder.notes || '');
+    setIsSaving(false);
     setError('');
   }, [reminder]);
 
@@ -99,11 +103,13 @@ export function EditReminderModal({
   const handleComplete = async () => {
     if (isSaving) return;
     setIsSaving(true);
+    setError('');
     try {
       await onMarkComplete(reminder.uid);
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Failed to complete reminder');
+    } finally {
       setIsSaving(false);
     }
   };
