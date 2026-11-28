@@ -80,10 +80,14 @@ export function EmailDetailModal({
   useEffect(() => {
     if (!email) {
       setDetail(null);
+      setIsLoading(false);
       setReplyText('');
       setShowReply(false);
       setError('');
       setStatusMessage('');
+      setIsActing(false);
+      setIsSending(false);
+      setIsDrafting(false);
       return;
     }
 
@@ -93,6 +97,9 @@ export function EmailDetailModal({
     setError('');
     setReplyText('');
     setStatusMessage('');
+    setIsActing(false);
+    setIsSending(false);
+    setIsDrafting(false);
 
     const params = new URLSearchParams({ id: email.id });
     if (email.accountEmail) params.set('account', email.accountEmail);
@@ -146,6 +153,7 @@ export function EmailDetailModal({
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Failed to update email');
+    } finally {
       setIsActing(false);
     }
   };
@@ -203,6 +211,7 @@ export function EmailDetailModal({
       setTimeout(() => onClose(), 800);
     } catch (err: any) {
       setError(err?.message || 'Network error sending reply');
+    } finally {
       setIsSending(false);
     }
   };
