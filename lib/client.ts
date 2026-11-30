@@ -1,4 +1,4 @@
-import { CalendarEvent } from './types';
+import { CalendarEvent, SyncHealthStatus } from './types';
 
 /**
  * Safely fetches JSON from an API route without letting Safari/WebKit throw
@@ -203,4 +203,34 @@ export function getUpcomingEventIds(events: CalendarEvent[]): Set<string> {
   }
 
   return ids;
+}
+
+/**
+ * Preserves previously loaded schedule events when CalDAV sync fails completely or partially,
+ * instead of clearing the Schedule UI with an empty array.
+ */
+export function mergeCalendarEventsOnSync(
+  previousEvents: CalendarEvent[],
+  incomingEvents: CalendarEvent[],
+  calendarHealth?: SyncHealthStatus['appleCalendar']
+): CalendarEvent[] {
+  if (!calendarHealth || calendarHealth.status !== 'ERROR') {
+    return incomingEvents;
+  }
+
+  const failedCalendars = calendarHealth.failedCalendars || [];
+  if (calendarHealth.partial && failedCalendars.length > 0) {
+    const failedNames = new Set(failedCalendars.map(c => c.name.trim().toLowerCase()));
+    const incomingIds = new Set(incomingEvents.map(e => e.id));
+    const preserved = previousEvents.filter(
+      e =>
+        failedNames.has((e.calendarName || '').trim().toLowerCase()) &&
+        !incomingIds.has(e.id)
+    );
+    return [...incomingEvents, ...preserved].sort(
+      (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
+    );
+  }
+
+  return previousEvents.length > 0 ? previousEvents : incomingEvents;
 }

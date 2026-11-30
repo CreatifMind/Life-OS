@@ -13,7 +13,7 @@ import { NewEventModal } from '@/components/NewEventModal';
 import { EventDetailModal } from '@/components/EventDetailModal';
 import { LifeAssistantDrawer } from '@/components/LifeAssistantDrawer';
 import { CalendarEvent, ReminderTask, EmailThread, DailyBriefing, SyncHealthStatus } from '@/lib/types';
-import { getClientTimeZoneInfo, getUpcomingEventIds, safeFetchJson } from '@/lib/client';
+import { getClientTimeZoneInfo, getUpcomingEventIds, mergeCalendarEventsOnSync, safeFetchJson } from '@/lib/client';
 
 type MobileTab = 'briefing' | 'schedule' | 'tasks' | 'mail';
 
@@ -55,7 +55,12 @@ export default function DashboardPage() {
       const json = await safeFetchJson('/api/sync');
 
       if (json.data) {
-        setEvents(json.data.events || []);
+        const nextEvents = mergeCalendarEventsOnSync(
+          latestDataRef.current.events,
+          json.data.events || [],
+          json.data.health?.appleCalendar
+        );
+        setEvents(nextEvents);
         setReminders(json.data.reminders || []);
         setEmails(json.data.emails || []);
         setHealth(json.data.health);
@@ -116,7 +121,11 @@ export default function DashboardPage() {
     setSyncError(null);
     try {
       const json = await safeFetchJson('/api/sync');
-      const nextEvents = json.data?.events || [];
+      const nextEvents = mergeCalendarEventsOnSync(
+        latestDataRef.current.events,
+        json.data?.events || [],
+        json.data?.health?.appleCalendar
+      );
       const nextReminders = json.data?.reminders || [];
       const nextEmails = json.data?.emails || [];
 
@@ -486,6 +495,7 @@ export default function DashboardPage() {
               isLoading={isSyncing && events.length === 0}
               onOpenNewEventModal={() => setIsEventModalOpen(true)}
               onSelectEvent={evt => setSelectedEvent(evt)}
+              health={health?.appleCalendar}
             />
           </div>
 

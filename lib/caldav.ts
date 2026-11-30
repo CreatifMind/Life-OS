@@ -66,7 +66,12 @@ export async function invalidateCollectionsCache(): Promise<void> {
 }
 
 export async function discoverCollections(forceRefresh = false) {
-  if (!forceRefresh && cachedCollections && Date.now() - cachedCollections.timestamp < MEMORY_CACHE_TTL_MS) {
+  if (
+    !forceRefresh &&
+    cachedCollections &&
+    cachedCollections.calendars.length > 0 &&
+    Date.now() - cachedCollections.timestamp < MEMORY_CACHE_TTL_MS
+  ) {
     return cachedCollections;
   }
 
@@ -122,6 +127,10 @@ export async function discoverCollections(forceRefresh = false) {
     'Content-Type': 'application/xml; charset=utf-8',
   }, homeBody);
 
+  if (hRes.status >= 400) {
+    throw new Error(`iCloud calendar home discovery failed (HTTP ${hRes.status}).`);
+  }
+
   const homeHref = extractInnerHref(hRes.text, 'calendar-home-set');
   if (!homeHref) throw new Error('Could not locate calendar-home-set.');
   const homeUrl = resolveUrl(clusterHost, homeHref);
@@ -140,6 +149,10 @@ export async function discoverCollections(forceRefresh = false) {
     'Depth': '1',
     'Content-Type': 'application/xml; charset=utf-8',
   }, collectionsBody);
+
+  if (colRes.status >= 400) {
+    throw new Error(`iCloud calendar collection discovery failed (HTTP ${colRes.status}).`);
+  }
 
   const responseBlocks = [...colRes.text.matchAll(/<(?:[a-zA-Z0-9_-]+:)?response[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?response>/gi)];
   const calendars: Array<{ name: string; url: string }> = [];
@@ -168,9 +181,12 @@ export async function discoverCollections(forceRefresh = false) {
     }
   }
 
-  cachedCollections = { calendars, reminderLists, timestamp: Date.now() };
-  void saveAppSetting(CALDAV_CACHE_KEY, JSON.stringify(cachedCollections)).catch(() => {});
-  return cachedCollections;
+  const discovered = { calendars, reminderLists, timestamp: Date.now() };
+  if (calendars.length > 0) {
+    cachedCollections = discovered;
+    void saveAppSetting(CALDAV_CACHE_KEY, JSON.stringify(discovered)).catch(() => {});
+  }
+  return discovered;
 }
 
 function unfoldIcs(raw: string): string {
@@ -264,8 +280,27 @@ function parseIcsDate(rawValue: string, rawParams: string = ''): { iso: string; 
   }
 }
 
-export async function fetchLiveCalendarEvents(daysPast = 14, daysFuture = 60, allowRediscover = true): Promise<CalendarEvent[]> {
+export interface FailedCalendar {
+  name: string;
+  error: string;
+  status?: number;
+}
+
+export interface FetchCalendarEventsWithStatusResult {
+  events: CalendarEvent[];
+  failedCalendars: FailedCalendar[];
+  totalCalendars: number;
+}
+
+export async function fetchLiveCalendarEventsWithStatus(
+  daysPast = 14,
+  daysFuture = 60,
+  allowRediscover = true
+): Promise<FetchCalendarEventsWithStatusResult> {
   const { calendars } = await discoverCollections();
+  if (calendars.length === 0) {
+    throw new Error('No Apple Calendars discovered from iCloud CalDAV.');
+  }
 
   const now = new Date();
   const startRange = new Date(now.getTime() - daysPast * 24 * 60 * 60 * 1000).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
@@ -298,6 +333,12 @@ export async function fetchLiveCalendarEvents(daysPast = 14, daysFuture = 60, al
 
       if (res.status === 401 || res.status === 404 || res.status === 410) {
         sawStaleUrl = true;
+      }
+
+      if (res.status >= 400) {
+        const err = new Error(`CalDAV REPORT failed (HTTP ${res.status})`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
       }
 
       const events: CalendarEvent[] = [];
@@ -356,17 +397,48 @@ export async function fetchLiveCalendarEvents(daysPast = 14, daysFuture = 60, al
   if (sawStaleUrl && allowRediscover) {
     await invalidateCollectionsCache();
     await discoverCollections(true);
-    return fetchLiveCalendarEvents(daysPast, daysFuture, false);
+    return fetchLiveCalendarEventsWithStatus(daysPast, daysFuture, false);
   }
 
   const allEvents: CalendarEvent[] = [];
-  for (const r of results) {
+  const failedCalendars: FailedCalendar[] = [];
+  results.forEach((r, idx) => {
+    const cal = calendars[idx];
     if (r.status === 'fulfilled') {
       allEvents.push(...r.value);
+    } else {
+      const reason = r.reason as (Error & { status?: number }) | undefined;
+      failedCalendars.push({
+        name: cal.name,
+        error: reason?.message || `Failed to fetch calendar "${cal.name}"`,
+        ...(typeof reason?.status === 'number' ? { status: reason.status } : {}),
+      });
     }
-  }
+  });
 
-  return allEvents.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
+  return {
+    events: allEvents.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()),
+    failedCalendars,
+    totalCalendars: calendars.length,
+  };
+}
+
+export async function fetchLiveCalendarEvents(
+  daysPast = 14,
+  daysFuture = 60,
+  allowRediscover = true
+): Promise<CalendarEvent[]> {
+  const { events, failedCalendars } = await fetchLiveCalendarEventsWithStatus(
+    daysPast,
+    daysFuture,
+    allowRediscover
+  );
+  if (failedCalendars.length > 0) {
+    throw new Error(
+      `Apple Calendar sync failed (${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')})`
+    );
+  }
+  return events;
 }
 
 export async function fetchLiveReminders(): Promise<ReminderTask[]> {

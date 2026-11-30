@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Calendar as CalendarIcon, Clock, MapPin, CalendarDays, Layers, Plus, Repeat } from 'lucide-react';
-import { CalendarEvent } from '@/lib/types';
+import { Calendar as CalendarIcon, Clock, MapPin, CalendarDays, Layers, Plus, Repeat, AlertTriangle } from 'lucide-react';
+import { CalendarEvent, SyncHealthStatus } from '@/lib/types';
 import { getEventAllDayRange, parseYmdLocal } from '@/lib/client';
 
 interface CalendarTimelineProps {
@@ -10,6 +10,7 @@ interface CalendarTimelineProps {
   isLoading: boolean;
   onOpenNewEventModal?: () => void;
   onSelectEvent?: (event: CalendarEvent) => void;
+  health?: SyncHealthStatus['appleCalendar'];
 }
 
 interface ExpandedTimelineItem {
@@ -23,8 +24,11 @@ interface ExpandedTimelineItem {
   dateRangeLabel?: string;
 }
 
-export function CalendarTimeline({ events, isLoading, onOpenNewEventModal, onSelectEvent }: CalendarTimelineProps) {
+export function CalendarTimeline({ events, isLoading, onOpenNewEventModal, onSelectEvent, health }: CalendarTimelineProps) {
   const [showPast, setShowPast] = useState(false);
+  const isError = health?.status === 'ERROR';
+  const failedCalendars = health?.failedCalendars || [];
+  const isPartialError = isError && Boolean(health?.partial) && failedCalendars.length > 0;
 
   const formatTime = (isoString: string) => {
     try {
@@ -170,23 +174,56 @@ export function CalendarTimeline({ events, isLoading, onOpenNewEventModal, onSel
         </div>
       </div>
 
+      {isError && events.length > 0 && (
+        <div
+          className="mb-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-start gap-2"
+          title={health?.message}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="min-w-0 text-[11px] text-amber-300 leading-snug">
+            <p className="font-medium">
+              {isPartialError
+                ? `Couldn't refresh ${failedCalendars.map(c => c.name).join(', ')} — showing last synced events.`
+                : 'Calendar sync failed — showing last synced schedule.'}
+            </p>
+            {health?.message && (
+              <p className="text-amber-200/75 truncate mt-0.5">{health.message}</p>
+            )}
+          </div>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="space-y-3 py-4 animate-pulse">
           <div className="h-16 bg-zinc-950/60 rounded-xl" />
           <div className="h-16 bg-zinc-950/60 rounded-xl" />
         </div>
       ) : Object.keys(grouped).length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
-          <div className="w-10 h-10 rounded-full bg-zinc-800/50 flex items-center justify-center text-zinc-500 mb-2.5">
-            <CalendarDays className="w-5 h-5" />
+        isError && events.length === 0 ? (
+          <div className="flex-1 flex flex-col items-center justify-center py-8 px-3 text-center">
+            <div className="w-10 h-10 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <p className="text-xs font-medium text-white">
+              Calendar sync failed
+            </p>
+            <p className="text-[11px] text-zinc-400 max-w-[240px] mt-1 leading-relaxed">
+              {health?.message || 'Unable to load events from Apple Calendar. Try syncing again.'}
+            </p>
           </div>
-          <p className="text-xs font-medium text-zinc-300">
-            {showPast ? 'No past events in view' : 'No upcoming events'}
-          </p>
-          <p className="text-[11px] text-zinc-500 max-w-[200px] mt-0.5">
-            {showPast ? 'Past events older than 14 days are archived.' : 'Your schedule is clear.'}
-          </p>
-        </div>
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
+            <div className="w-10 h-10 rounded-full bg-zinc-800/50 flex items-center justify-center text-zinc-500 mb-2.5">
+              <CalendarDays className="w-5 h-5" />
+            </div>
+            <p className="text-xs font-medium text-zinc-300">
+              {showPast ? 'No past events in view' : 'No upcoming events'}
+            </p>
+            <p className="text-[11px] text-zinc-500 max-w-[200px] mt-0.5">
+              {showPast ? 'Past events older than 14 days are archived.' : 'Your schedule is clear.'}
+            </p>
+          </div>
+        )
       ) : (
         <div className="space-y-4 flex-1 overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none max-h-[420px] pr-1">
           {Object.entries(grouped).map(([dateKey, group]) => {
