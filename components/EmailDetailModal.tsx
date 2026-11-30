@@ -334,7 +334,7 @@ export function EmailDetailModal({
             <iframe
               title={detail.subject || 'Email content'}
               srcDoc={detail.htmlBody}
-              sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
+              sandbox="allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
               className="w-full h-full flex-1 min-h-[380px] bg-white border-0"
             />
           ) : (

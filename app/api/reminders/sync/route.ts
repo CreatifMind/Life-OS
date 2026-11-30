@@ -40,20 +40,49 @@ function generateTaskUid(title: string, listName: string): string {
   return `task-${clean}`;
 }
 
+function isClaimFlag(value: string | null): boolean {
+  return value === '1' || value === 'true';
+}
+
+async function claimPendingRemindersResponse(format: string | null): Promise<NextResponse> {
+  const pending = await getPendingReminders();
+  if (pending.length > 0) {
+    await clearPendingReminders(pending.map(p => p.uid || p.id).filter(Boolean));
+  }
+  if (format === 'lines') {
+    const lines = pending
+      .map(p => String(p.title || '').trim())
+      .filter(Boolean)
+      .join('\n');
+    return new NextResponse(lines, {
+      status: 200,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+  return NextResponse.json({
+    success: true,
+    claimedCount: pending.length,
+    pendingReminders: pending,
+  });
+}
+
 export async function GET(req: NextRequest) {
   try {
     if (!(await isAuthorizedSyncRequest(req))) {
       return NextResponse.json({ success: false, error: 'Unauthorized sync request' }, { status: 401 });
     }
 
+    if (isClaimFlag(req.nextUrl.searchParams.get('claim'))) {
+      return NextResponse.json(
+        { success: false, error: 'Claiming pending reminders requires POST' },
+        { status: 405, headers: { Allow: 'POST' } }
+      );
+    }
+
     const format = req.nextUrl.searchParams.get('format');
-    const claim = req.nextUrl.searchParams.get('claim') === '1';
 
     if (format === 'lines') {
       const pending = await getPendingReminders();
-      if (claim && pending.length > 0) {
-        await clearPendingReminders(pending.map(p => p.uid || p.id).filter(Boolean));
-      }
       const lines = pending
         .map(p => String(p.title || '').trim())
         .filter(Boolean)
@@ -105,6 +134,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Unauthorized sync request' }, { status: 401 });
     }
 
+    const format = req.nextUrl.searchParams.get('format');
+    if (isClaimFlag(req.nextUrl.searchParams.get('claim'))) {
+      return await claimPendingRemindersResponse(format);
+    }
+
     const contentType = req.headers.get('content-type') || '';
     let rawItems: any[] = [];
     let createdPendingUids: string[] = [];
@@ -116,6 +150,19 @@ export async function POST(req: NextRequest) {
       if (Array.isArray(body)) {
         rawItems = body;
       } else if (body && typeof body === 'object') {
+        const arrayEntry = Object.entries(body).find(
+          ([k, v]) =>
+            k !== 'createdPendingUids' &&
+            k !== 'completedTitlesProcessed' &&
+            Array.isArray(v)
+        );
+        if (
+          !arrayEntry &&
+          (body.action === 'claim' || body.action === 'claimPending' || body.claim === true)
+        ) {
+          const requestedFormat = typeof body.format === 'string' ? body.format : format;
+          return await claimPendingRemindersResponse(requestedFormat);
+        }
         if (Array.isArray(body.createdPendingUids)) {
           createdPendingUids = body.createdPendingUids.filter((u: any) => typeof u === 'string');
         }
@@ -130,12 +177,6 @@ export async function POST(req: NextRequest) {
           );
         }
         // Find reminders array property (excluding metadata arrays)
-        const arrayEntry = Object.entries(body).find(
-          ([k, v]) =>
-            k !== 'createdPendingUids' &&
-            k !== 'completedTitlesProcessed' &&
-            Array.isArray(v)
-        );
         if (arrayEntry && Array.isArray(arrayEntry[1])) {
           rawItems = arrayEntry[1];
         } else {

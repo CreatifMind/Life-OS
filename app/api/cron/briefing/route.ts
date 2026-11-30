@@ -7,25 +7,41 @@ import { COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 
 export const maxDuration = 30; // Max execution timeout for Vercel Hobby serverless
 
-export async function GET(req: NextRequest) {
+function timingSafeStringEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function hasValidCronSecret(req: NextRequest): boolean {
+  const secrets = [process.env.CRON_SECRET, process.env.SYNC_SECRET].filter(
+    (s): s is string => Boolean(s)
+  );
+  if (secrets.length === 0) return false;
+
+  const authHeader = req.headers.get('authorization') || '';
+  const querySecret = req.nextUrl.searchParams.get('secret') || '';
+  const headerSecret = req.headers.get('x-cron-secret') || req.headers.get('x-sync-secret') || '';
+
+  return secrets.some(
+    secret =>
+      timingSafeStringEqual(authHeader, `Bearer ${secret}`) ||
+      timingSafeStringEqual(querySecret, secret) ||
+      timingSafeStringEqual(headerSecret, secret)
+  );
+}
+
+async function hasValidDashboardSession(req: NextRequest): Promise<boolean> {
+  const dashPass = process.env.DASHBOARD_PASSWORD;
+  if (!dashPass) return false;
+  return verifySessionToken(req.cookies.get(COOKIE_NAME)?.value, dashPass);
+}
+
+async function runCronBriefing(): Promise<NextResponse> {
   try {
-    // 1. Verify Vercel Cron Secret / Sync Secret / Dashboard Session (when configured)
-    const authHeader = req.headers.get('authorization');
-    const querySecret = req.nextUrl.searchParams.get('secret');
-    const cronSecret = process.env.CRON_SECRET || process.env.SYNC_SECRET;
-    if (cronSecret) {
-      const hasSecret =
-        authHeader === `Bearer ${cronSecret}` ||
-        querySecret === cronSecret ||
-        (process.env.SYNC_SECRET && (authHeader === `Bearer ${process.env.SYNC_SECRET}` || querySecret === process.env.SYNC_SECRET));
-      const dashPass = process.env.DASHBOARD_PASSWORD;
-      const hasSession = dashPass ? await verifySessionToken(req.cookies.get(COOKIE_NAME)?.value, dashPass) : false;
-
-      if (!hasSecret && !hasSession) {
-        return NextResponse.json({ error: 'Unauthorized cron invocation' }, { status: 401 });
-      }
-    }
-
     console.log('[CRON] Starting automated 8:00 AM MYT Daily Briefing generation...');
 
     // 2. Fetch ground-truth data from Apple CalDAV and Gmail
@@ -86,4 +102,27 @@ export async function GET(req: NextRequest) {
     await logSyncAudit('CRON_DAILY_BRIEFING', false, { error: err.message });
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });
   }
+}
+
+export async function GET(req: NextRequest) {
+  // GET triggers (e.g. Vercel Cron) must present a non-cookie secret; never trust session cookies on GET.
+  if (!hasValidCronSecret(req)) {
+    return NextResponse.json({ error: 'Unauthorized cron invocation' }, { status: 401 });
+  }
+  return runCronBriefing();
+}
+
+export async function POST(req: NextRequest) {
+  const hasAnyAuthConfig = Boolean(
+    process.env.CRON_SECRET || process.env.SYNC_SECRET || process.env.DASHBOARD_PASSWORD
+  );
+  const authorized =
+    hasValidCronSecret(req) ||
+    (await hasValidDashboardSession(req)) ||
+    (!hasAnyAuthConfig && process.env.NODE_ENV !== 'production');
+
+  if (!authorized) {
+    return NextResponse.json({ error: 'Unauthorized cron invocation' }, { status: 401 });
+  }
+  return runCronBriefing();
 }
