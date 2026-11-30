@@ -356,21 +356,278 @@ function extractAttachmentsFromPayload(payload: any, acc: EmailAttachment[] = []
   return acc;
 }
 
-function sanitizeEmailHtml(html: string, rawMessageId: string, accountEmail: string, attachments: EmailAttachment[]): string {
-  let clean = html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/\son\w+="[^"]*"/gi, '')
-    .replace(/\son\w+='[^']*'/gi, '')
-    .replace(/href\s*=\s*"javascript:[^"]*"/gi, 'href="#"')
-    .replace(/href\s*=\s*'javascript:[^']*'/gi, "href='#'")
-    .replace(/\btarget\s*=\s*["']_(?:self|parent|top)["']/gi, 'target="_blank" rel="noopener noreferrer"');
+const SAFE_INLINE_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+]);
+const MAX_INLINE_CID_BYTES = 2 * 1024 * 1024;
+const MAX_INLINE_CID_TOTAL_BYTES = 5 * 1024 * 1024;
+const MAX_INLINE_CID_COUNT = 10;
 
-  // Rewrite inline cid: image references to our authenticated attachment proxy route
-  for (const att of attachments) {
-    if (att.contentId) {
-      const proxyUrl = `/api/gmail/attachment?messageId=${encodeURIComponent(rawMessageId)}&attachmentId=${encodeURIComponent(att.attachmentId)}&account=${encodeURIComponent(accountEmail)}&mimeType=${encodeURIComponent(att.mimeType)}&filename=${encodeURIComponent(att.filename)}`;
-      clean = clean.replace(new RegExp(`cid:${att.contentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'gi'), proxyUrl);
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getKnownAppHosts(): Set<string> {
+  const hosts = new Set<string>(['life-os-xi-drab.vercel.app']);
+  const candidates = [
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.VERCEL_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+      hosts.add(new URL(normalized).hostname.toLowerCase());
+    } catch {
+      // Ignore malformed env values
     }
+  }
+  return hosts;
+}
+
+function decodeHtmlEntitiesForUrlCheck(value: string): string {
+  return value
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&sol;/gi, '/')
+    .replace(/&colon;/gi, ':')
+    .replace(/&amp;/gi, '&');
+}
+
+function unescapeCssUrl(value: string): string {
+  return value
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/\\(.)/g, '$1');
+}
+
+function isBlockedEmailUrl(rawUrl: string, allowCssEscapes = false): boolean {
+  let candidate = decodeHtmlEntitiesForUrlCheck(rawUrl);
+  if (allowCssEscapes) {
+    candidate = unescapeCssUrl(candidate);
+  }
+  candidate = candidate.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!candidate) return false;
+
+  if (/^(?:javascript|vbscript):/i.test(candidate)) {
+    return true;
+  }
+
+  try {
+    const base = 'https://same-origin.invalid';
+    const parsed = new URL(candidate, base);
+    if (parsed.protocol === 'javascript:' || parsed.protocol === 'vbscript:') {
+      return true;
+    }
+    const isApiPath = /^\/api(?:\/|$)/i.test(parsed.pathname);
+    if (!isApiPath) return false;
+
+    if (parsed.origin === base) return true;
+    return getKnownAppHosts().has(parsed.hostname.toLowerCase());
+  } catch {
+    return /^(\/|\\)*api(\/|\\|$|\?|#)/i.test(candidate);
+  }
+}
+
+function normalizeBase64UrlToStandard(data: string): string {
+  return data.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+}
+
+function estimateBase64ByteLength(b64: string): number {
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
+function extractInlineCidDataFromPayload(
+  payload: any,
+  acc: Map<string, { dataUri: string; bytes: number }> = new Map()
+): Map<string, { dataUri: string; bytes: number }> {
+  if (!payload) return acc;
+  if (!payload.body?.attachmentId && typeof payload.body?.data === 'string' && payload.body.data.length > 0) {
+    const partHeaders = payload.headers || [];
+    const cidHeader = partHeaders.find((h: any) => h.name.toLowerCase() === 'content-id')?.value || '';
+    const contentId = cidHeader.replace(/^<|>$/g, '').trim();
+    const normalizedMime = String(payload.mimeType || '').split(';')[0].trim().toLowerCase();
+    if (contentId && SAFE_INLINE_IMAGE_MIME_TYPES.has(normalizedMime)) {
+      const normalized = normalizeBase64UrlToStandard(payload.body.data);
+      const bytes = estimateBase64ByteLength(normalized);
+      if (bytes > 0 && bytes <= MAX_INLINE_CID_BYTES) {
+        acc.set(contentId, {
+          dataUri: `data:${normalizedMime};base64,${normalized}`,
+          bytes,
+        });
+      }
+    }
+  }
+  if (Array.isArray(payload.parts)) {
+    for (const part of payload.parts) {
+      extractInlineCidDataFromPayload(part, acc);
+    }
+  }
+  return acc;
+}
+
+async function resolveInlineCidDataUris(
+  cleanMessageId: string,
+  accessToken: string,
+  payload: any,
+  rawHtml: string,
+  attachments: EmailAttachment[]
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (!rawHtml) return result;
+
+  let totalBytes = 0;
+
+  // 1. Collect any inline image parts whose data is already embedded in the message payload
+  const embeddedParts = extractInlineCidDataFromPayload(payload);
+  for (const [contentId, entry] of embeddedParts.entries()) {
+    const escapedCid = contentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`cid:${escapedCid}`, 'i').test(rawHtml)) continue;
+    if (totalBytes + entry.bytes > MAX_INLINE_CID_TOTAL_BYTES) continue;
+    result.set(contentId, entry.dataUri);
+    totalBytes += entry.bytes;
+  }
+
+  // 2. Fetch referenced inline cid: image attachments and inline them as data: URIs
+  const candidates = attachments
+    .filter(att => {
+      if (!att.contentId || result.has(att.contentId)) return false;
+      const normalizedMime = att.mimeType.split(';')[0].trim().toLowerCase();
+      if (!SAFE_INLINE_IMAGE_MIME_TYPES.has(normalizedMime)) return false;
+      if (att.size > MAX_INLINE_CID_BYTES) return false;
+      const escapedCid = att.contentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`cid:${escapedCid}`, 'i').test(rawHtml);
+    })
+    .slice(0, MAX_INLINE_CID_COUNT);
+
+  if (candidates.length === 0) return result;
+
+  const fetched = await Promise.allSettled(
+    candidates.map(async att => {
+      const normalizedMime = att.mimeType.split(';')[0].trim().toLowerCase();
+      const res = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanMessageId)}/attachments/${encodeURIComponent(att.attachmentId)}`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data.error || !data.data) return null;
+      const normalized = normalizeBase64UrlToStandard(String(data.data));
+      const bytes = estimateBase64ByteLength(normalized);
+      if (bytes <= 0 || bytes > MAX_INLINE_CID_BYTES) return null;
+      return {
+        contentId: att.contentId!,
+        dataUri: `data:${normalizedMime};base64,${normalized}`,
+        bytes,
+      };
+    })
+  );
+
+  for (const item of fetched) {
+    if (item.status === 'fulfilled' && item.value) {
+      if (totalBytes + item.value.bytes > MAX_INLINE_CID_TOTAL_BYTES) continue;
+      result.set(item.value.contentId, item.value.dataUri);
+      totalBytes += item.value.bytes;
+    }
+  }
+
+  return result;
+}
+
+export function sanitizeEmailHtml(
+  html: string,
+  inlineCidDataUris: Map<string, string> = new Map()
+): string {
+  let clean = html
+    // Strip executable scripts, base URL overrides, and meta directives (e.g. meta refresh)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<script\b[^>]*>/gi, '')
+    .replace(/<base\b[^>]*\/?>/gi, '')
+    .replace(/<\/base\s*>/gi, '')
+    .replace(/<meta\b[^>]*\/?>/gi, '')
+    // Strip inline event handlers (quoted and unquoted)
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '')
+    // Remove <link> tags targeting blocked/same-origin /api/ URLs
+    .replace(/<link\b[^>]*>/gi, tag => {
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(tag);
+      const hrefVal = hrefMatch ? (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '') : '';
+      return isBlockedEmailUrl(hrefVal) ? '' : tag;
+    })
+    // Neutralize javascript:/vbscript: and same-origin /api/ URLs in URL-bearing attributes
+    .replace(
+      /\b(href|src|action|formaction|poster|data|background|xlink:href|cite|longdesc)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+      (match, attr: string, dq?: string, sq?: string, uq?: string) => {
+        const val = dq ?? sq ?? uq ?? '';
+        if (!isBlockedEmailUrl(val)) return match;
+        const lowerAttr = attr.toLowerCase();
+        if (lowerAttr === 'href' || lowerAttr === 'action' || lowerAttr === 'formaction') {
+          return `${attr}="#"`;
+        }
+        return '';
+      }
+    )
+    // Filter blocked/same-origin /api/ URLs out of srcset attributes
+    .replace(
+      /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+      (match, dq?: string, sq?: string, uq?: string) => {
+        const raw = dq ?? sq ?? uq ?? '';
+        const kept = raw
+          .split(',')
+          .map(entry => entry.trim())
+          .filter(entry => {
+            if (!entry) return false;
+            const urlPart = entry.split(/\s+/)[0] || '';
+            return !isBlockedEmailUrl(urlPart);
+          });
+        if (kept.length === 0) return '';
+        return `srcset="${kept.join(', ')}"`;
+      }
+    )
+    // Neutralize blocked/same-origin /api/ URLs in CSS url(...) and @import rules
+    .replace(
+      /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]+))\s*\)/gi,
+      (match, dq?: string, sq?: string, uq?: string) => {
+        const val = dq ?? sq ?? uq ?? '';
+        return isBlockedEmailUrl(val, true) ? 'url("about:invalid")' : match;
+      }
+    )
+    .replace(
+      /@import\s+(?:"([^"]*)"|'([^']*)')[^;]*;?/gi,
+      (match, dq?: string, sq?: string) => {
+        const val = dq ?? sq ?? '';
+        return isBlockedEmailUrl(val, true) ? '' : match;
+      }
+    )
+    .replace(
+      /\btarget\s*=\s*(?:"_(?:self|parent|top)"|'_(?:self|parent|top)'|_(?:self|parent|top)\b)/gi,
+      'target="_blank" rel="noopener noreferrer"'
+    );
+
+  // Rewrite inline cid: image references to inlined data: URIs so iframe needs no allow-same-origin
+  for (const [contentId, dataUri] of inlineCidDataUris.entries()) {
+    const escapedCid = contentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    clean = clean.replace(new RegExp(`cid:${escapedCid}`, 'gi'), () => dataUri);
   }
 
   const headInject = `<meta name="viewport" content="width=device-width, initial-scale=1.0" /><base target="_blank" /><style>html,body{margin:0;padding:16px;max-width:100%!important;overflow-x:hidden!important;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5;color:#18181b;background:#ffffff;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;}*,*::before,*::after{box-sizing:border-box!important;}table,tbody,tr,td,div,section,center{max-width:100%!important;}table{width:auto!important;}img{max-width:100%!important;height:auto!important;}a{color:#2563eb;}</style>`;
@@ -425,8 +682,13 @@ export async function fetchEmailDetail(rawId: string, accountEmail?: string): Pr
   const body = extractBodyFromPayload(msg.payload) || msg.snippet || '(Empty message)';
   const allAttachments = extractAttachmentsFromPayload(msg.payload);
   const rawHtml = extractHtmlFromPayload(msg.payload);
-  const htmlBody = rawHtml ? sanitizeEmailHtml(rawHtml, rawId, email, allAttachments) : undefined;
-  const visibleAttachments = allAttachments.filter(a => a.filename && (!a.contentId || !rawHtml.includes(`cid:${a.contentId}`)));
+  const inlineCidDataUris = rawHtml
+    ? await resolveInlineCidDataUris(cleanId, accessToken, msg.payload, rawHtml, allAttachments)
+    : new Map<string, string>();
+  const htmlBody = rawHtml ? sanitizeEmailHtml(rawHtml, inlineCidDataUris) : undefined;
+  const visibleAttachments = allAttachments.filter(
+    a => a.filename && (!a.contentId || !inlineCidDataUris.has(a.contentId))
+  );
 
   return {
     id: rawId,
@@ -690,18 +952,10 @@ function toBulletLines(text: string): string[] {
     .filter(Boolean);
 }
 
-export async function sendBriefingEmail(
+export function buildBriefingEmailHtml(
   briefing: DailyBriefing,
-  recipientEmail: string,
   openReminders: ReminderTask[] = []
-): Promise<boolean> {
-  const accounts = await getConnectedGoogleAccounts();
-  const normalizedRecipient = recipientEmail.trim().toLowerCase();
-  const orderedAccounts = [
-    ...accounts.filter(a => a.email.toLowerCase() === normalizedRecipient),
-    ...accounts.filter(a => a.email.toLowerCase() !== normalizedRecipient),
-  ];
-
+): { subject: string; htmlBody: string } {
   const formattedDate = new Date(briefing.generatedAt).toLocaleDateString('en-MY', {
     timeZone: 'Asia/Kuala_Lumpur',
     weekday: 'short',
@@ -721,9 +975,9 @@ export async function sendBriefingEmail(
         day: 'numeric',
         month: 'short',
       });
-      dueLabel = ` <span style="color: #71717a;">(${dueStr})</span>`;
+      dueLabel = ` <span style="color: #71717a;">(${escapeHtml(dueStr)})</span>`;
     }
-    return `${t.title}${dueLabel}`;
+    return `${escapeHtml(t.title)}${dueLabel}`;
   });
 
   const htmlBody = `
@@ -732,7 +986,7 @@ export async function sendBriefingEmail(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${subject}</title>
+  <title>${escapeHtml(subject)}</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #09090b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f4f4f5;">
   <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #09090b; padding: 24px 12px;">
@@ -744,7 +998,7 @@ export async function sendBriefingEmail(
               <table width="100%" border="0" cellspacing="0" cellpadding="0">
                 <tr>
                   <td>
-                    <span style="font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #818cf8; text-transform: uppercase;">LIFE OS • ${formattedDate}</span>
+                    <span style="font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #818cf8; text-transform: uppercase;">LIFE OS • ${escapeHtml(formattedDate)}</span>
                   </td>
                   <td align="right">
                     <a href="https://life-os-xi-drab.vercel.app" style="display: inline-block; padding: 6px 12px; background-color: #4f46e5; color: #ffffff; text-decoration: none; font-size: 11px; font-weight: 600; border-radius: 6px;">Open →</a>
@@ -759,13 +1013,13 @@ export async function sendBriefingEmail(
               <!-- Focus -->
               <div style="margin-bottom: 18px; padding: 10px 14px; background-color: rgba(79, 70, 229, 0.12); border-left: 3px solid #818cf8; border-radius: 6px;">
                 <span style="font-size: 10px; font-weight: 700; color: #818cf8; text-transform: uppercase; letter-spacing: 0.06em;">Focus</span>
-                <p style="margin: 4px 0 0 0; font-size: 13px; color: #f4f4f5; font-weight: 500;">${focusText}</p>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #f4f4f5; font-weight: 500;">${escapeHtml(focusText)}</p>
               </div>
 
               <!-- Priorities -->
               <span style="font-size: 10px; font-weight: 700; color: #a1a1aa; text-transform: uppercase; letter-spacing: 0.06em;">Priorities</span>
               <ul style="margin: 6px 0 18px 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: #e4e4e7;">
-                ${briefing.topPriorities.map(p => `<li style="margin-bottom: 4px;"><strong style="color: #ffffff;">${p.title}</strong> <span style="color: #a1a1aa;">— ${p.reason}</span></li>`).join('')}
+                ${briefing.topPriorities.map(p => `<li style="margin-bottom: 4px;"><strong style="color: #ffffff;">${escapeHtml(p.title)}</strong> <span style="color: #a1a1aa;">— ${escapeHtml(p.reason)}</span></li>`).join('')}
               </ul>
 
               <!-- Important Tasks -->
@@ -777,7 +1031,7 @@ export async function sendBriefingEmail(
               <!-- Schedule -->
               <span style="font-size: 10px; font-weight: 700; color: #a1a1aa; text-transform: uppercase; letter-spacing: 0.06em;">Schedule</span>
               <ul style="margin: 6px 0 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: #e4e4e7;">
-                ${scheduleBullets.length > 0 ? scheduleBullets.map(s => `<li style="margin-bottom: 3px;">${s}</li>`).join('') : '<li style="color: #71717a;">No scheduled events</li>'}
+                ${scheduleBullets.length > 0 ? scheduleBullets.map(s => `<li style="margin-bottom: 3px;">${escapeHtml(s)}</li>`).join('') : '<li style="color: #71717a;">No scheduled events</li>'}
               </ul>
             </td>
           </tr>
@@ -788,6 +1042,23 @@ export async function sendBriefingEmail(
 </body>
 </html>
   `.trim();
+
+  return { subject, htmlBody };
+}
+
+export async function sendBriefingEmail(
+  briefing: DailyBriefing,
+  recipientEmail: string,
+  openReminders: ReminderTask[] = []
+): Promise<boolean> {
+  const accounts = await getConnectedGoogleAccounts();
+  const normalizedRecipient = recipientEmail.trim().toLowerCase();
+  const orderedAccounts = [
+    ...accounts.filter(a => a.email.toLowerCase() === normalizedRecipient),
+    ...accounts.filter(a => a.email.toLowerCase() !== normalizedRecipient),
+  ];
+
+  const { subject, htmlBody } = buildBriefingEmailHtml(briefing, openReminders);
 
   const rawMessage = [
     `To: ${recipientEmail}`,
