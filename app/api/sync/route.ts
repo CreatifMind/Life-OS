@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { fetchLiveCalendarEvents, fetchLiveReminders } from '@/lib/caldav';
+import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders } from '@/lib/caldav';
 import { fetchRecentEmailsWithStatus, getConnectedGoogleAccounts, hasGmailSendScope } from '@/lib/gmail';
 
 export const maxDuration = 30;
@@ -7,14 +7,24 @@ export const maxDuration = 30;
 export async function GET() {
   try {
     const [eventsResult, remindersResult, emailsResult, accountsResult, sendScopeResult] = await Promise.allSettled([
-      fetchLiveCalendarEvents(14, 60),
+      fetchLiveCalendarEventsWithStatus(14, 60),
       fetchLiveReminders(),
       fetchRecentEmailsWithStatus(10),
       getConnectedGoogleAccounts(),
       hasGmailSendScope(),
     ]);
 
-    const events = eventsResult.status === 'fulfilled' ? eventsResult.value : [];
+    const calendarPayload = eventsResult.status === 'fulfilled' ? eventsResult.value : null;
+    const events = calendarPayload ? calendarPayload.events : [];
+    const failedCalendars = calendarPayload ? calendarPayload.failedCalendars : [];
+    const totalCalendars = calendarPayload ? calendarPayload.totalCalendars : 0;
+    const allCalendarsFailed =
+      eventsResult.status === 'rejected' ||
+      (totalCalendars > 0 && failedCalendars.length >= totalCalendars);
+    const hasCalendarFailures = eventsResult.status === 'rejected' || failedCalendars.length > 0;
+    const isPartialCalendarFailure =
+      eventsResult.status === 'fulfilled' && failedCalendars.length > 0 && !allCalendarsFailed;
+
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
     const emailPayload = emailsResult.status === 'fulfilled' ? emailsResult.value : null;
     const emails = emailPayload ? emailPayload.threads : [];
@@ -27,8 +37,17 @@ export async function GET() {
 
     const health = {
       appleCalendar: {
-        status: eventsResult.status === 'fulfilled' ? 'OK' : 'ERROR',
-        message: eventsResult.status === 'rejected' ? eventsResult.reason?.message : undefined,
+        status: hasCalendarFailures ? 'ERROR' : 'OK',
+        message:
+          eventsResult.status === 'rejected'
+            ? eventsResult.reason?.message
+            : failedCalendars.length > 0
+            ? allCalendarsFailed
+              ? `All ${totalCalendars} calendars failed to sync: ${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')}`
+              : `${failedCalendars.length} of ${totalCalendars} calendars failed to sync: ${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')}`
+            : undefined,
+        failedCalendars: failedCalendars.length > 0 ? failedCalendars : undefined,
+        partial: isPartialCalendarFailure ? true : undefined,
       },
       appleReminders: {
         status: remindersResult.status === 'fulfilled' ? 'OK' : 'ERROR',

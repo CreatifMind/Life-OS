@@ -86,7 +86,13 @@ export interface DailyBriefing {
 }
 
 export interface SyncHealthStatus {
-  appleCalendar: { status: 'OK' | 'ERROR' | 'PENDING'; lastSync?: string; message?: string };
+  appleCalendar: {
+    status: 'OK' | 'ERROR' | 'PENDING';
+    lastSync?: string;
+    message?: string;
+    failedCalendars?: Array<{ name: string; error: string; status?: number }>;
+    partial?: boolean;
+  };
   appleReminders: { status: 'OK' | 'ERROR' | 'PENDING'; lastSync?: string; message?: string };
   gmail: {
     status: 'OK' | 'ERROR' | 'PENDING';
