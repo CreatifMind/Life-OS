@@ -234,6 +234,10 @@ export default function DashboardPage() {
           json.restoredTask,
           ...prev.filter(r => r.uid !== uid && r.id !== uid),
         ]);
+      } else if (json.task) {
+        setReminders(prev =>
+          prev.map(t => (t.uid === uid || t.id === uid ? { ...t, ...json.task } : t))
+        );
       }
     } catch (err: any) {
       setSyncError(err?.message || 'Failed to update Apple Reminder');
