@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { fetchLiveReminders } from '@/lib/caldav';
-import { addPendingReminder, updateSyncedReminderStatus } from '@/lib/db';
+import { addPendingReminder, updateSyncedReminderStatusDetailed } from '@/lib/db';
 
 export async function GET() {
   try {
@@ -38,22 +38,51 @@ export async function PATCH(req: Request) {
     const body = await req.json();
     const { uid, isCompleted, title, listName, dueDate, notes } = body || {};
 
-    if (!uid) {
+    if (!uid || !String(uid).trim()) {
       return NextResponse.json({ success: false, error: 'Task UID is required' }, { status: 400 });
     }
 
-    const updated = await updateSyncedReminderStatus(String(uid), Boolean(isCompleted));
-    if (!updated && !isCompleted && title) {
+    const nextCompleted = Boolean(isCompleted);
+    const trimmedTitle = typeof title === 'string' ? title.trim() : '';
+    const trimmedListName = typeof listName === 'string' ? listName.trim() : undefined;
+
+    const result = await updateSyncedReminderStatusDetailed(String(uid).trim(), nextCompleted, {
+      title: trimmedTitle || undefined,
+      listName: trimmedListName || undefined,
+    });
+
+    if (result.status === 'updated') {
+      return NextResponse.json({
+        success: true,
+        matchedBy: result.matchedBy,
+        ...(result.task ? { task: result.task } : {}),
+      });
+    }
+
+    if (result.status === 'ambiguous') {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Multiple reminders matched this title. Refresh and try again.',
+        },
+        { status: 409 }
+      );
+    }
+
+    if (!nextCompleted && trimmedTitle) {
       const restoredTask = await addPendingReminder({
-        title: String(title),
-        listName: listName ? String(listName) : 'Reminders',
+        title: trimmedTitle,
+        listName: trimmedListName || 'Reminders',
         dueDate: dueDate ? String(dueDate) : undefined,
         notes: notes ? String(notes) : undefined,
       });
       return NextResponse.json({ success: true, restoredTask });
     }
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json(
+      { success: false, error: 'Reminder not found. Refresh reminders and try again.' },
+      { status: 404 }
+    );
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });
   }
