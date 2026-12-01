@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Mail, CheckSquare, Inbox, Plus, X, Check } from 'lucide-react';
 import { EmailThread } from '@/lib/types';
 
@@ -53,7 +53,7 @@ export function GmailTriageWidget({
   const [selectedAccount, setSelectedAccount] = useState<string>('all');
   const [confirmDisconnect, setConfirmDisconnect] = useState<string | null>(null);
   const isError = health?.status === 'ERROR';
-  const accounts = health?.accounts || [];
+  const accounts = useMemo(() => health?.accounts || [], [health?.accounts]);
   const failedAccounts = health?.failedAccounts || [];
   const failedEmailSet = new Set(failedAccounts.map(f => f.email.toLowerCase()));
 
@@ -63,10 +63,26 @@ export function GmailTriageWidget({
     return () => clearTimeout(timer);
   }, [confirmDisconnect]);
 
+  useEffect(() => {
+    if (selectedAccount === 'all') return;
+    const isStillConnected = accounts.some(
+      acc => acc.toLowerCase() === selectedAccount.toLowerCase()
+    );
+    if (!isStillConnected) {
+      setSelectedAccount('all');
+    }
+  }, [accounts, selectedAccount]);
+
+  const effectiveSelectedAccount =
+    selectedAccount === 'all' ||
+    accounts.some(acc => acc.toLowerCase() === selectedAccount.toLowerCase())
+      ? selectedAccount
+      : 'all';
+
   const filteredEmails =
-    selectedAccount === 'all'
+    effectiveSelectedAccount === 'all'
       ? emails
-      : emails.filter(e => (e.accountEmail || '').toLowerCase() === selectedAccount.toLowerCase());
+      : emails.filter(e => (e.accountEmail || '').toLowerCase() === effectiveSelectedAccount.toLowerCase());
 
   return (
     <div className="rounded-2xl p-5 bg-[#111114] border border-zinc-800/70 flex flex-col h-full">
@@ -94,7 +110,7 @@ export function GmailTriageWidget({
             <button
               onClick={() => setSelectedAccount('all')}
               className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                selectedAccount === 'all'
+                effectiveSelectedAccount === 'all'
                   ? 'bg-white text-zinc-950'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
               }`}
@@ -103,7 +119,7 @@ export function GmailTriageWidget({
             </button>
           )}
           {accounts.map(acc => {
-            const active = selectedAccount.toLowerCase() === acc.toLowerCase();
+            const active = effectiveSelectedAccount.toLowerCase() === acc.toLowerCase();
             const isConfirming = confirmDisconnect?.toLowerCase() === acc.toLowerCase();
             return (
               <div
@@ -122,6 +138,9 @@ export function GmailTriageWidget({
                       onClick={e => {
                         e.stopPropagation();
                         setConfirmDisconnect(null);
+                        if (selectedAccount.toLowerCase() === acc.toLowerCase()) {
+                          setSelectedAccount('all');
+                        }
                         onDisconnectAccount(acc);
                       }}
                       className="font-semibold text-rose-300 hover:text-white"
@@ -227,20 +246,20 @@ export function GmailTriageWidget({
           </a>
         </div>
       ) : filteredEmails.length === 0 ? (
-        selectedAccount !== 'all' && failedEmailSet.has(selectedAccount.toLowerCase()) ? (
+        effectiveSelectedAccount !== 'all' && failedEmailSet.has(effectiveSelectedAccount.toLowerCase()) ? (
           <div className="flex-1 flex flex-col items-center justify-center py-8 px-3 text-center">
             <div className="w-9 h-9 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-2.5">
               <Mail className="w-4 h-4" />
             </div>
-            <p className="text-xs font-medium text-white mb-1">{shortAccountLabel(selectedAccount)} Disconnected</p>
+            <p className="text-xs font-medium text-white mb-1">{shortAccountLabel(effectiveSelectedAccount)} Disconnected</p>
             <p className="text-[11px] text-zinc-500 max-w-[230px] mb-3.5 leading-relaxed">
-              Session expired or revoked for {selectedAccount}.
+              Session expired or revoked for {effectiveSelectedAccount}.
             </p>
             <a
-              href={`/api/auth/google/url?login_hint=${encodeURIComponent(selectedAccount)}`}
+              href={`/api/auth/google/url?login_hint=${encodeURIComponent(effectiveSelectedAccount)}`}
               className="px-3.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-medium transition-colors"
             >
-              Reconnect {shortAccountLabel(selectedAccount)}
+              Reconnect {shortAccountLabel(effectiveSelectedAccount)}
             </a>
           </div>
         ) : (

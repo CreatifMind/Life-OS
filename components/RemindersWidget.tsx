@@ -27,6 +27,7 @@ export function RemindersWidget({
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [quickTitle, setQuickTitle] = useState('');
   const [isAdding, setIsAdding] = useState(false);
+  const [quickAddError, setQuickAddError] = useState<string | null>(null);
   const [showCompleted, setShowCompleted] = useState(false);
 
   const handleToggle = async (uid: string, currentStatus: boolean) => {
@@ -44,8 +45,11 @@ export function RemindersWidget({
     if (!trimmed || !onQuickAddTask || isAdding) return;
     try {
       setIsAdding(true);
+      setQuickAddError(null);
       await onQuickAddTask(trimmed);
       setQuickTitle('');
+    } catch (err: any) {
+      setQuickAddError(err?.message || 'Could not save reminder. Please try again.');
     } finally {
       setIsAdding(false);
     }
@@ -156,23 +160,43 @@ export function RemindersWidget({
 
       {/* Inline Quick-Add Bar */}
       {onQuickAddTask && (
-        <form onSubmit={handleQuickAdd} className="flex items-center gap-2 mb-3">
-          <input
-            type="text"
-            value={quickTitle}
-            onChange={e => setQuickTitle(e.target.value)}
-            placeholder="Add a reminder..."
-            disabled={isAdding}
-            className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-950/60 border border-zinc-800/70 focus:border-zinc-500 focus:outline-none text-xs text-white placeholder:text-zinc-600 transition-colors"
-          />
-          <button
-            type="submit"
-            disabled={!quickTitle.trim() || isAdding}
-            className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 disabled:opacity-30 text-zinc-950 text-xs font-medium transition-colors shrink-0"
-          >
-            {isAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Add'}
-          </button>
-        </form>
+        <div className="mb-3">
+          <form onSubmit={handleQuickAdd} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={quickTitle}
+              onChange={e => {
+                setQuickTitle(e.target.value);
+                if (quickAddError) setQuickAddError(null);
+              }}
+              placeholder="Add a reminder..."
+              disabled={isAdding}
+              className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-950/60 border border-zinc-800/70 focus:border-zinc-500 focus:outline-none text-xs text-white placeholder:text-zinc-600 transition-colors"
+            />
+            <button
+              type="submit"
+              disabled={!quickTitle.trim() || isAdding}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 disabled:opacity-30 text-zinc-950 text-xs font-medium transition-colors shrink-0"
+            >
+              {isAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Add'}
+            </button>
+          </form>
+          {quickAddError && (
+            <div
+              role="alert"
+              className="mt-2 px-2.5 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-[11px] text-rose-400 flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{quickAddError}</span>
+              <button
+                type="button"
+                onClick={() => setQuickAddError(null)}
+                className="text-[10px] opacity-75 hover:opacity-100 font-medium shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {isLoading ? (

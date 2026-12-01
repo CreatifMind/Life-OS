@@ -392,9 +392,16 @@ export default function DashboardPage() {
           accountEmail: email.accountEmail,
         }),
       });
-    } catch {
-      setEmails(prev => [email, ...prev]);
-      setSelectedEmail(email);
+    } catch (err: any) {
+      setSyncError(err?.message || 'Failed to mark email as read.');
+      setEmails(prev => {
+        if (prev.some(e => e.id === email.id)) return prev;
+        return [...prev, email].sort((a, b) => {
+          const timeA = new Date(a.receivedAt).getTime();
+          const timeB = new Date(b.receivedAt).getTime();
+          return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+        });
+      });
     }
   };
 
