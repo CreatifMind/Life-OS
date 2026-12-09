@@ -34,6 +34,8 @@ export default function DashboardPage() {
   const [selectedReminder, setSelectedReminder] = useState<ReminderTask | null>(null);
   const [authBanner, setAuthBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [trashedToast, setTrashedToast] = useState<{ email: EmailThread; isUndoing: boolean } | null>(null);
+  const trashedToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -383,6 +385,44 @@ export default function DashboardPage() {
     setIsModalOpen(true);
   };
 
+  const restoreEmailSorted = useCallback((email: EmailThread) => {
+    setEmails(prev => {
+      if (prev.some(e => e.id === email.id)) return prev;
+      return [...prev, email].sort((a, b) => {
+        const timeA = new Date(a.receivedAt).getTime();
+        const timeB = new Date(b.receivedAt).getTime();
+        return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+      });
+    });
+  }, []);
+
+  const dismissTrashedToast = useCallback(() => {
+    if (trashedToastTimerRef.current) {
+      clearTimeout(trashedToastTimerRef.current);
+      trashedToastTimerRef.current = null;
+    }
+    setTrashedToast(null);
+  }, []);
+
+  const showTrashedToast = useCallback((email: EmailThread) => {
+    if (trashedToastTimerRef.current) {
+      clearTimeout(trashedToastTimerRef.current);
+    }
+    setTrashedToast({ email, isUndoing: false });
+    trashedToastTimerRef.current = setTimeout(() => {
+      setTrashedToast(null);
+      trashedToastTimerRef.current = null;
+    }, 8000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (trashedToastTimerRef.current) {
+        clearTimeout(trashedToastTimerRef.current);
+      }
+    };
+  }, []);
+
   // 1-Click Mark Email as Read in Gmail
   const handleMarkRead = async (email: EmailThread) => {
     setEmails(prev => prev.filter(e => e.id !== email.id));
@@ -398,14 +438,57 @@ export default function DashboardPage() {
       });
     } catch (err: any) {
       setSyncError(err?.message || 'Failed to mark email as read.');
-      setEmails(prev => {
-        if (prev.some(e => e.id === email.id)) return prev;
-        return [...prev, email].sort((a, b) => {
-          const timeA = new Date(a.receivedAt).getTime();
-          const timeB = new Date(b.receivedAt).getTime();
-          return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
-        });
+      restoreEmailSorted(email);
+    }
+  };
+
+  // Move Email to Gmail Trash (syncs directly to Gmail app, recoverable for 30 days)
+  const handleTrashEmail = async (email: EmailThread) => {
+    setEmails(prev => prev.filter(e => e.id !== email.id));
+    if (selectedEmail?.id === email.id) {
+      setSelectedEmail(null);
+    }
+    try {
+      await safeFetchJson('/api/gmail/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'trash',
+          id: email.id,
+          accountEmail: email.accountEmail,
+        }),
       });
+      showTrashedToast(email);
+    } catch (err: any) {
+      setSyncError(err?.message || 'Failed to move email to Gmail Trash.');
+      restoreEmailSorted(email);
+    }
+  };
+
+  // Undo Move to Gmail Trash
+  const handleUndoTrash = async () => {
+    if (!trashedToast || trashedToast.isUndoing) return;
+    const { email } = trashedToast;
+    if (trashedToastTimerRef.current) {
+      clearTimeout(trashedToastTimerRef.current);
+      trashedToastTimerRef.current = null;
+    }
+    setTrashedToast({ email, isUndoing: true });
+    try {
+      await safeFetchJson('/api/gmail/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'untrash',
+          id: email.id,
+          accountEmail: email.accountEmail,
+        }),
+      });
+      restoreEmailSorted(email);
+      setTrashedToast(null);
+    } catch (err: any) {
+      setSyncError(err?.message || 'Failed to restore email from Gmail Trash.');
+      setTrashedToast(null);
     }
   };
 
@@ -534,6 +617,7 @@ export default function DashboardPage() {
               onConvertToTask={handleConvertToTask}
               onSelectEmail={email => setSelectedEmail(email)}
               onMarkRead={handleMarkRead}
+              onTrash={handleTrashEmail}
               onDisconnectAccount={async (email) => {
                 try {
                   await safeFetchJson('/api/gmail/accounts', {
@@ -558,7 +642,41 @@ export default function DashboardPage() {
         onClose={() => setSelectedEmail(null)}
         onConvertToTask={handleConvertToTask}
         onEmailCleared={emailId => setEmails(prev => prev.filter(e => e.id !== emailId))}
+        onEmailTrashed={email => {
+          setEmails(prev => prev.filter(e => e.id !== email.id));
+          showTrashedToast(email);
+        }}
       />
+
+      {/* Undo Trash Toast */}
+      {trashedToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 sm:bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md px-4 py-3 rounded-xl bg-[#16161A] border border-zinc-700/80 shadow-2xl flex items-center justify-between gap-3 text-xs text-zinc-200"
+        >
+          <div className="min-w-0">
+            <p className="font-medium text-white">Moved to Gmail Trash</p>
+            <p className="text-[11px] text-zinc-400 truncate">{trashedToast.email.subject}</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleUndoTrash}
+              disabled={trashedToast.isUndoing}
+              className="px-2.5 py-1 rounded-md bg-white hover:bg-zinc-200 text-zinc-950 font-medium transition-colors disabled:opacity-50"
+            >
+              {trashedToast.isUndoing ? 'Restoring...' : 'Undo'}
+            </button>
+            <button
+              onClick={dismissTrashedToast}
+              className="text-zinc-400 hover:text-white text-[11px] font-medium"
+              aria-label="Dismiss notification"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Quick Add Apple Calendar Event Modal */}
       <NewEventModal

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchEmailDetail, modifyEmailLabels, replyToEmail } from '@/lib/gmail';
+import { fetchEmailDetail, modifyEmailLabels, replyToEmail, trashEmail, untrashEmail } from '@/lib/gmail';
 import { callGemini } from '@/lib/gemini';
 
 export const dynamic = 'force-dynamic';
@@ -35,6 +35,18 @@ export async function POST(req: NextRequest) {
     if (action === 'archive') {
       if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
       await modifyEmailLabels(id, accountEmail, ['UNREAD', 'INBOX']);
+      return NextResponse.json({ success: true });
+    }
+
+    if (action === 'trash') {
+      if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
+      await trashEmail(id, accountEmail);
+      return NextResponse.json({ success: true });
+    }
+
+    if (action === 'untrash') {
+      if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
+      await untrashEmail(id, accountEmail);
       return NextResponse.json({ success: true });
     }
 

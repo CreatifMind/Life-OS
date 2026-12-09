@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { X, Mail, Check, Archive, CheckSquare, Send, Sparkles, Loader2, Paperclip, Reply } from 'lucide-react';
+import { X, Mail, Check, Archive, CheckSquare, Send, Sparkles, Loader2, Paperclip, Reply, Trash2 } from 'lucide-react';
 import { EmailThread } from '@/lib/types';
 import { safeFetchJson } from '@/lib/client';
 
@@ -59,6 +59,7 @@ interface EmailDetailModalProps {
   onClose: () => void;
   onConvertToTask: (email: EmailThread) => void;
   onEmailCleared: (emailId: string) => void;
+  onEmailTrashed?: (email: EmailThread) => void;
 }
 
 export function EmailDetailModal({
@@ -66,6 +67,7 @@ export function EmailDetailModal({
   onClose,
   onConvertToTask,
   onEmailCleared,
+  onEmailTrashed,
 }: EmailDetailModalProps) {
   const [detail, setDetail] = useState<EmailDetail | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -136,7 +138,7 @@ export function EmailDetailModal({
 
   if (!email) return null;
 
-  const handleLabelAction = async (action: 'markRead' | 'archive') => {
+  const handleLabelAction = async (action: 'markRead' | 'archive' | 'trash') => {
     setIsActing(true);
     setError('');
     try {
@@ -149,7 +151,11 @@ export function EmailDetailModal({
           accountEmail: email.accountEmail,
         }),
       });
-      onEmailCleared(email.id);
+      if (action === 'trash' && onEmailTrashed) {
+        onEmailTrashed(email);
+      } else {
+        onEmailCleared(email.id);
+      }
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Failed to update email');
@@ -300,6 +306,16 @@ export function EmailDetailModal({
           >
             <CheckSquare className="w-3.5 h-3.5 text-amber-400" />
             <span>To Reminder</span>
+          </button>
+
+          <button
+            onClick={() => handleLabelAction('trash')}
+            disabled={isActing}
+            className="sm:ml-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-rose-500/15 border border-zinc-800 hover:border-rose-500/30 text-zinc-300 hover:text-rose-300 text-xs font-medium transition-colors disabled:opacity-50"
+            title="Move to Gmail Trash (recoverable for 30 days)"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+            <span>Trash</span>
           </button>
         </div>
 

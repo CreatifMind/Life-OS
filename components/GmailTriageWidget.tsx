@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { Mail, CheckSquare, Inbox, Plus, X, Check } from 'lucide-react';
+import { Mail, CheckSquare, Inbox, Plus, X, Check, Trash2 } from 'lucide-react';
 import { EmailThread } from '@/lib/types';
 
 interface GmailTriageWidgetProps {
@@ -10,6 +10,7 @@ interface GmailTriageWidgetProps {
   onConvertToTask: (email: EmailThread) => void;
   onSelectEmail?: (email: EmailThread) => void;
   onMarkRead?: (email: EmailThread) => void;
+  onTrash?: (email: EmailThread) => void;
   onDisconnectAccount?: (email: string) => void;
   health?: {
     status: string;
@@ -47,11 +48,13 @@ export function GmailTriageWidget({
   onConvertToTask,
   onSelectEmail,
   onMarkRead,
+  onTrash,
   onDisconnectAccount,
   health,
 }: GmailTriageWidgetProps) {
   const [selectedAccount, setSelectedAccount] = useState<string>('all');
   const [confirmDisconnect, setConfirmDisconnect] = useState<string | null>(null);
+  const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
   const isError = health?.status === 'ERROR';
   const accounts = useMemo(() => health?.accounts || [], [health?.accounts]);
   const failedAccounts = health?.failedAccounts || [];
@@ -62,6 +65,12 @@ export function GmailTriageWidget({
     const timer = setTimeout(() => setConfirmDisconnect(null), 4000);
     return () => clearTimeout(timer);
   }, [confirmDisconnect]);
+
+  useEffect(() => {
+    if (!confirmTrashId) return;
+    const timer = setTimeout(() => setConfirmTrashId(null), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmTrashId]);
 
   useEffect(() => {
     if (selectedAccount === 'all') return;
@@ -331,6 +340,49 @@ export function GmailTriageWidget({
                     <CheckSquare className="w-3 h-3" />
                     <span>Task</span>
                   </button>
+
+                  {onTrash && (
+                    confirmTrashId === email.id ? (
+                      <div
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/40 text-[11px]"
+                        onClick={e => e.stopPropagation()}
+                      >
+                        <button
+                          onClick={e => {
+                            e.stopPropagation();
+                            setConfirmTrashId(null);
+                            onTrash(email);
+                          }}
+                          className="font-semibold text-rose-300 hover:text-white"
+                          title="Confirm move to Gmail Trash"
+                        >
+                          Trash?
+                        </button>
+                        <button
+                          onClick={e => {
+                            e.stopPropagation();
+                            setConfirmTrashId(null);
+                          }}
+                          className="text-zinc-400 hover:text-white"
+                          title="Cancel"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={e => {
+                          e.stopPropagation();
+                          setConfirmTrashId(email.id);
+                        }}
+                        className="p-1 rounded-md text-zinc-500 hover:text-rose-400 hover:bg-zinc-800/80 transition-colors"
+                        title="Move to Gmail Trash"
+                        aria-label="Move to Gmail Trash"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )
+                  )}
                 </div>
               </div>
             </div>

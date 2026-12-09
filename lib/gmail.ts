@@ -743,13 +743,76 @@ export async function modifyEmailLabels(
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({ removeLabelIds }),
   });
 
-  const data = await res.json();
-  if (data.error) {
-    throw new Error(`Gmail modify error (${data.error.code}): ${data.error.message}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    throw new Error(`Gmail modify error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
   }
+  return true;
+}
+
+export async function trashEmail(rawId: string, accountEmail?: string): Promise<boolean> {
+  const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+
+  const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/trash`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    throw new Error(`Gmail trash error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
+  }
+  return true;
+}
+
+export async function untrashEmail(rawId: string, accountEmail?: string): Promise<boolean> {
+  const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+
+  const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/untrash`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    throw new Error(`Gmail untrash error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
+  }
+
+  // Ensure the restored message returns to Inbox (Gmail's untrash removes TRASH but may not re-apply INBOX)
+  const labelIds: string[] = Array.isArray(data.labelIds) ? data.labelIds : [];
+  if (!labelIds.includes('INBOX')) {
+    const restoreRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/modify`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ addLabelIds: ['INBOX'] }),
+      }
+    );
+    const restoreData = await restoreRes.json().catch(() => ({}));
+    if (!restoreRes.ok || restoreData.error) {
+      throw new Error(
+        `Gmail restore-to-inbox error (${restoreData.error?.code || restoreRes.status}): ${restoreData.error?.message || restoreRes.statusText}`
+      );
+    }
+  }
+
   return true;
 }
 
