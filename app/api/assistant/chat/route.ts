@@ -74,6 +74,13 @@ function extractYmd(val?: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
+function parseOptionalString(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed || /^(?:empty|none)$/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 const isObviouslyPersonal = (t: string) =>
   /\b(badminton|gym|workout|run|running|jog|pickleball|football|futsal|tennis|swim|swimming|dinner|lunch|breakfast|brunch|drinks|coffee|movie|cinema|hangout|date|party|concert|haircut|dentist|doctor|clinic|family|friends|ahma|mom|mum|dad|vacation|holiday)\b/i.test(t);
 
@@ -282,15 +289,19 @@ ${USER_NAME} asks: "${message}"
             const endYmd = e.endDate || e.startDate;
             matchesDate = existingDate >= e.startDate && existingDate <= endYmd;
           } else {
-            const localYmd = new Intl.DateTimeFormat('en-CA', {
-              timeZone: activeTimeZone,
-              year: 'numeric',
-              month: '2-digit',
-              day: '2-digit',
-            }).format(new Date(e.startTime));
-            matchesDate = localYmd === existingDate;
+            const startDt = new Date(e.startTime);
+            if (!isNaN(startDt.getTime())) {
+              const localYmd = new Intl.DateTimeFormat('en-CA', {
+                timeZone: activeTimeZone,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+              }).format(startDt);
+              matchesDate = localYmd === existingDate;
+            }
           }
-          score += matchesDate ? 60 : -30;
+          if (!matchesDate) continue;
+          score += 60;
         }
 
         if (score > bestScore) {
@@ -302,13 +313,30 @@ ${USER_NAME} asks: "${message}"
       return bestEvent;
     };
 
-    const hasMatchingReminder = (t: string): boolean => {
+    const findMatchingReminder = (t: string): ReminderTask | undefined => {
       const needle = t.trim().toLowerCase();
-      if (!needle) return false;
-      return reminders.some(r => {
+      if (!needle) return undefined;
+
+      let bestReminder: ReminderTask | undefined;
+      let bestScore = 0;
+
+      for (const r of reminders) {
+        if (r.isCompleted) continue;
         const rt = r.title.trim().toLowerCase();
-        return !r.isCompleted && (rt === needle || rt.includes(needle) || needle.includes(rt));
-      });
+        if (!rt) continue;
+
+        let score = 0;
+        if (rt === needle) score = 100;
+        else if (rt.includes(needle) || needle.includes(rt)) score = 40;
+        else continue;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestReminder = r;
+        }
+      }
+
+      return bestReminder;
     };
 
     for (const action of actions) {
@@ -358,12 +386,13 @@ ${USER_NAME} asks: "${message}"
 
       if (type === 'UPDATE_REMINDER') {
         const existingTitle = String(action.existingTitle || action.title || '').trim();
-        const newTitle = String(action.newTitle || existingTitle).trim();
-        if (!existingTitle || !newTitle) continue;
+        if (!existingTitle) continue;
 
+        const matchedReminder = findMatchingReminder(existingTitle);
         const existingDate = extractYmd(action.existingDate);
         const matchedCalEvt = findMatchingCalendarEvent(existingTitle, existingDate);
-        if (matchedCalEvt && (userExplicitlySaidEvent || !hasMatchingReminder(existingTitle))) {
+        if (matchedCalEvt && (userExplicitlySaidEvent || !matchedReminder)) {
+          const updatedEventTitle = String(action.newTitle || matchedCalEvt.title || existingTitle).trim();
           if (matchedCalEvt.isRecurring) {
             actionResults.push({
               status: 'skipped',
@@ -382,7 +411,7 @@ ${USER_NAME} asks: "${message}"
               uid: matchedCalEvt.id,
               oldTitle: matchedCalEvt.title,
               oldDate: matchedCalEvt.startDate || matchedCalEvt.startTime,
-              title: newTitle,
+              title: updatedEventTitle,
               startTime: matchedCalEvt.startTime,
               endTime: matchedCalEvt.endTime,
               startDate: matchedCalEvt.startDate,
@@ -401,21 +430,28 @@ ${USER_NAME} asks: "${message}"
           continue;
         }
 
+        const newTitle = String(action.newTitle || matchedReminder?.title || existingTitle).trim();
+        if (!newTitle) continue;
+
         const clearDue = Boolean(action.clearDueDate);
-        const dueDate = !clearDue && action.dueDate && !/^empty|none$/i.test(String(action.dueDate).trim())
-          ? String(action.dueDate).trim()
-          : undefined;
-        const notes = action.notes && !/^empty|none$/i.test(String(action.notes).trim())
-          ? String(action.notes).trim()
-          : undefined;
+        const clearNotes = Boolean(action.clearNotes);
+        const explicitDueDate = parseOptionalString(action.dueDate);
+        const explicitNotes = parseOptionalString(action.notes);
+        const explicitListName = parseOptionalString(action.listName);
+
+        const dueDate = clearDue ? undefined : (explicitDueDate || matchedReminder?.dueDate || undefined);
+        const notes = clearNotes ? undefined : (explicitNotes || matchedReminder?.notes?.trim() || undefined);
+        const listName = explicitListName || matchedReminder?.listName?.trim() || 'Reminders';
 
         try {
           const task = await addPendingReminder({
             title: newTitle,
-            replaceTitle: existingTitle,
+            listName,
+            replaceTitle: matchedReminder?.title || existingTitle,
             dueDate,
             clearDueDate: clearDue,
             notes,
+            clearNotes,
           });
           createdReminders.push(task);
           mutatedReminders = true;
