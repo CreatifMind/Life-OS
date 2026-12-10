@@ -13,17 +13,24 @@ async function generateAndPersistBriefing(body?: any) {
   const hasClientReminders = Array.isArray(body?.reminders);
   const hasClientEmails = Array.isArray(body?.emails);
   const clientRemindersSyncFailed = Boolean(body?.remindersSyncFailed);
+  const clientCalendarSyncFailed = Boolean(body?.calendarSyncFailed);
+  const clientFailedCalendars: FailedCalendar[] = Array.isArray(body?.failedCalendars)
+    ? body.failedCalendars.filter(
+        (f: any): f is FailedCalendar =>
+          Boolean(f && typeof f.name === 'string' && typeof f.error === 'string')
+      )
+    : [];
 
   let events: CalendarEvent[] = hasClientEvents ? body.events : [];
   let reminders: ReminderTask[] = hasClientReminders ? body.reminders : [];
   let emails: EmailThread[] = hasClientEmails ? body.emails : [];
   let remindersUnavailable = clientRemindersSyncFailed && !hasClientReminders;
-  let failedCalendars: FailedCalendar[] = [];
-  let calendarUnavailable = false;
+  let failedCalendars: FailedCalendar[] = clientFailedCalendars;
+  let calendarUnavailable = clientCalendarSyncFailed && !hasClientEvents;
 
   const fetches: Array<Promise<void>> = [];
 
-  if (!hasClientEvents) {
+  if (!hasClientEvents && !clientCalendarSyncFailed) {
     fetches.push(
       fetchLiveCalendarEventsWithStatus(14, 60)
         .then(result => {

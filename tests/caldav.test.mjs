@@ -43,6 +43,7 @@ registerHooks({
 });
 
 const caldav = await import('../lib/caldav.ts');
+const client = await import('../lib/client.ts');
 
 function makeResponse(status, text, headers = {}) {
   const normalized = new Headers(headers);
@@ -476,4 +477,291 @@ test('date-scoped update replaces only the targeted instance and refuses recurri
     method: 'DELETE',
     url: 'https://p22-caldav.icloud.com/123/calendars/personal/sync-2.ics',
   });
+});
+
+function multiCalendarDiscoveryResponses(partition) {
+  return {
+    principal: makeResponse(
+      200,
+      `<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>`,
+      { 'x-apple-user-partition': String(partition) }
+    ),
+    home: makeResponse(
+      200,
+      `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:propstat><d:prop><c:calendar-home-set><d:href>/123/calendars/</d:href></c:calendar-home-set></d:prop></d:propstat></d:response></d:multistatus>`
+    ),
+    collections: makeResponse(
+      200,
+      `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+        <d:response>
+          <d:href>/123/calendars/personal/</d:href>
+          <d:propstat><d:prop>
+            <d:displayname>Personal</d:displayname>
+            <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+          </d:prop></d:propstat>
+        </d:response>
+        <d:response>
+          <d:href>/123/calendars/work/</d:href>
+          <d:propstat><d:prop>
+            <d:displayname>Work</d:displayname>
+            <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+          </d:prop></d:propstat>
+        </d:response>
+      </d:multistatus>`
+    ),
+  };
+}
+
+test('fetchLiveCalendarEvents throws on non-2xx when all calendars fail instead of returning empty schedule', async () => {
+  for (const status of [304, 500, 503]) {
+    await caldav.invalidateCollectionsCache();
+
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = init.method || 'GET';
+      if (method === 'PROPFIND') {
+        const disc = multiCalendarDiscoveryResponses(22);
+        if (u === 'https://caldav.icloud.com/') return disc.principal;
+        if (u.includes('/principal/')) return disc.home;
+        if (u.includes('/calendars/')) return disc.collections;
+      }
+      if (method === 'REPORT') {
+        return makeResponse(status, 'error');
+      }
+      throw new Error(`Unexpected request: ${method} ${u}`);
+    };
+
+    const withStatus = await caldav.fetchLiveCalendarEventsWithStatus(14, 60);
+    assert.equal(withStatus.events.length, 0);
+    assert.equal(withStatus.totalCalendars, 2);
+    assert.equal(withStatus.failedCalendars.length, 2);
+    assert.equal(withStatus.failedCalendars[0].status, status);
+
+    await assert.rejects(
+      () => caldav.fetchLiveCalendarEvents(14, 60),
+      new RegExp(`Apple Calendar sync failed.*HTTP ${status}`)
+    );
+  }
+});
+
+test('fetchLiveCalendarEventsWithStatus reports partial failures while returning events from healthy calendars', async () => {
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (method === 'PROPFIND') {
+      const disc = multiCalendarDiscoveryResponses(22);
+      if (u === 'https://caldav.icloud.com/') return disc.principal;
+      if (u.includes('/principal/')) return disc.home;
+      if (u.includes('/calendars/')) return disc.collections;
+    }
+    if (method === 'REPORT') {
+      if (u.includes('/personal/')) {
+        return makeResponse(
+          207,
+          makeReportXml([
+            {
+              href: '/123/calendars/personal/dinner.ics',
+              ics: `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-dinner\r\nSUMMARY:Dinner\r\nDTSTART:20261212T110000Z\r\nDTEND:20261212T123000Z\r\nEND:VEVENT\r\nEND:VCALENDAR`,
+            },
+          ])
+        );
+      }
+      if (u.includes('/work/')) {
+        return makeResponse(502, 'bad gateway');
+      }
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  const result = await caldav.fetchLiveCalendarEventsWithStatus(14, 60);
+  assert.equal(result.totalCalendars, 2);
+  assert.equal(result.events.length, 1);
+  assert.equal(result.events[0].title, 'Dinner');
+  assert.equal(result.failedCalendars.length, 1);
+  assert.equal(result.failedCalendars[0].name, 'Work');
+  assert.equal(result.failedCalendars[0].status, 502);
+
+  // fetchLiveCalendarEvents should return partial events when not all calendars failed
+  const events = await caldav.fetchLiveCalendarEvents(14, 60);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].title, 'Dinner');
+});
+
+test('fetchLiveCalendarEventsWithStatus invalidates cache and retries on stale-URL 401/404/410', async () => {
+  let activePartition = 10;
+  let reportCount = 0;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (method === 'PROPFIND') {
+      const disc = discoveryResponses(activePartition);
+      if (u === 'https://caldav.icloud.com/') return disc.principal;
+      if (u.includes('/principal/')) return disc.home;
+      if (u.includes('/calendars/')) return disc.collections;
+    }
+    if (method === 'REPORT') {
+      reportCount += 1;
+      if (u.includes('p10-caldav.icloud.com')) {
+        activePartition = 22;
+        return makeResponse(410, 'gone');
+      }
+      return makeResponse(
+        207,
+        makeReportXml([
+          {
+            href: '/123/calendars/personal/evt-fresh.ics',
+            ics: `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-fresh\r\nSUMMARY:Fresh Sync\r\nDTSTART:20261212T020000Z\r\nDTEND:20261212T030000Z\r\nEND:VEVENT\r\nEND:VCALENDAR`,
+          },
+        ])
+      );
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  await caldav.discoverCollections(true);
+  const result = await caldav.fetchLiveCalendarEventsWithStatus(14, 60);
+  assert.equal(reportCount, 2);
+  assert.equal(result.failedCalendars.length, 0);
+  assert.equal(result.events.length, 1);
+  assert.equal(result.events[0].title, 'Fresh Sync');
+});
+
+test('updateAppleCalendarEvent retries DELETE after PUT triggers partition rediscovery so no duplicate remains', async () => {
+  let activePartition = 10;
+  const writes = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (method === 'PROPFIND') {
+      const disc = discoveryResponses(activePartition);
+      if (u === 'https://caldav.icloud.com/') return disc.principal;
+      if (u.includes('/principal/')) return disc.home;
+      if (u.includes('/calendars/')) return disc.collections;
+    }
+    if (method === 'REPORT') {
+      return makeResponse(
+        207,
+        makeReportXml([
+          {
+            href: '/123/calendars/personal/evt-orig.ics',
+            ics: `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-orig\r\nSUMMARY:Board Review\r\nDTSTART:20261211T020000Z\r\nDTEND:20261211T030000Z\r\nEND:VEVENT\r\nEND:VCALENDAR`,
+          },
+        ])
+      );
+    }
+    if (method === 'PUT') {
+      writes.push({ method, url: u });
+      if (u.includes('p10-caldav.icloud.com')) {
+        activePartition = 22;
+        return makeResponse(410, 'stale partition on PUT');
+      }
+      return makeResponse(201, '');
+    }
+    if (method === 'DELETE') {
+      writes.push({ method, url: u });
+      if (u.includes('p10-caldav.icloud.com')) {
+        return makeResponse(410, 'stale partition on DELETE');
+      }
+      return makeResponse(204, '');
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  await caldav.discoverCollections(true);
+  const res = await caldav.updateAppleCalendarEvent({
+    uid: 'evt-orig',
+    oldTitle: 'Board Review',
+    title: 'Board Review (Moved)',
+    startTime: '2026-12-12T02:00:00.000Z',
+    endTime: '2026-12-12T03:00:00.000Z',
+  });
+
+  assert.equal(res.deletedOld, 1);
+  assert.equal(writes.filter(w => w.method === 'DELETE').length, 2);
+  assert.equal(
+    writes[writes.length - 1].url,
+    'https://p22-caldav.icloud.com/123/calendars/personal/evt-orig.ics'
+  );
+});
+
+test('deleteAppleCalendarEventByUid throws on non-2xx DELETE failure instead of masking as not-found', async () => {
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (method === 'PROPFIND') {
+      const disc = discoveryResponses(22);
+      if (u === 'https://caldav.icloud.com/') return disc.principal;
+      if (u.includes('/principal/')) return disc.home;
+      if (u.includes('/calendars/')) return disc.collections;
+    }
+    if (method === 'REPORT') {
+      return makeResponse(
+        207,
+        makeReportXml([
+          {
+            href: '/123/calendars/personal/evt-1.ics',
+            ics: `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-1\r\nSUMMARY:Dentist\r\nDTSTART:20261212T020000Z\r\nDTEND:20261212T030000Z\r\nEND:VEVENT\r\nEND:VCALENDAR`,
+          },
+        ])
+      );
+    }
+    if (method === 'DELETE') {
+      return makeResponse(500, 'server error');
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  await assert.rejects(
+    () => caldav.deleteAppleCalendarEventByUid('evt-1', 'Dentist'),
+    /Apple Calendar failed to delete event \(HTTP 500\)/
+  );
+});
+
+test('buildBriefingPayload propagates total and partial calendar sync failures instead of empty schedule', () => {
+  const totalFailPayload = client.buildBriefingPayload(
+    { events: [], reminders: [], emails: [] },
+    'Asia/Kuala_Lumpur',
+    { status: 'OK' },
+    {
+      status: 'ERROR',
+      message: 'All 2 calendars failed',
+      failedCalendars: [
+        { name: 'Work', error: 'HTTP 500', status: 500 },
+        { name: 'Personal', error: 'HTTP 500', status: 500 },
+      ],
+    }
+  );
+  assert.equal(totalFailPayload.events, undefined);
+  assert.equal(totalFailPayload.calendarSyncFailed, true);
+  assert.equal(totalFailPayload.failedCalendars?.length, 2);
+
+  const partialFailPayload = client.buildBriefingPayload(
+    {
+      events: [
+        {
+          id: 'evt-1',
+          title: 'Dinner',
+          calendarName: 'Personal',
+          startTime: '2026-12-12T11:00:00.000Z',
+          endTime: '2026-12-12T12:30:00.000Z',
+          isAllDay: false,
+        },
+      ],
+      reminders: [],
+      emails: [],
+    },
+    'Asia/Kuala_Lumpur',
+    { status: 'OK' },
+    {
+      status: 'ERROR',
+      partial: true,
+      message: '1 of 2 calendars failed',
+      failedCalendars: [{ name: 'Work', error: 'HTTP 502', status: 502 }],
+    }
+  );
+  assert.equal(partialFailPayload.events?.length, 1);
+  assert.equal(partialFailPayload.calendarSyncFailed, undefined);
+  assert.deepEqual(partialFailPayload.failedCalendars, [{ name: 'Work', error: 'HTTP 502', status: 502 }]);
 });

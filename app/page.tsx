@@ -110,11 +110,24 @@ export default function DashboardPage() {
       );
 
       const requestBody = payload
-        ? buildBriefingPayload(payload, timeZone, latestHealthRef.current?.appleReminders)
+        ? buildBriefingPayload(
+            payload,
+            timeZone,
+            latestHealthRef.current?.appleReminders,
+            latestHealthRef.current?.appleCalendar
+          )
         : {
             timeZone,
             ...(latestHealthRef.current?.appleReminders?.status === 'ERROR'
               ? { remindersSyncFailed: true }
+              : {}),
+            ...(latestHealthRef.current?.appleCalendar?.status === 'ERROR'
+              ? {
+                  calendarSyncFailed: true,
+                  ...(latestHealthRef.current.appleCalendar.failedCalendars?.length
+                    ? { failedCalendars: latestHealthRef.current.appleCalendar.failedCalendars }
+                    : {}),
+                }
               : {}),
           };
 
@@ -170,7 +183,8 @@ export default function DashboardPage() {
       const briefingPayload = buildBriefingPayload(
         { events: nextEvents, reminders: nextReminders, emails: nextEmails },
         timeZone,
-        json.data?.health?.appleReminders
+        json.data?.health?.appleReminders,
+        json.data?.health?.appleCalendar
       );
       const briefingJson = await safeFetchJson('/api/briefing/generate', {
         method: 'POST',
