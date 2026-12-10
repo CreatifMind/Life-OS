@@ -24,16 +24,25 @@ export async function createSessionToken(secret: string): Promise<string> {
   return toHex(sig);
 }
 
+export async function timingSafeStringEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+  const expectedSig = await crypto.subtle.sign('HMAC', key, enc.encode(b));
+  return crypto.subtle.verify('HMAC', key, expectedSig, enc.encode(a));
+}
+
 export async function verifySessionToken(token: string | undefined, secret: string): Promise<boolean> {
   if (!token || !secret) return false;
   try {
     const expected = await createSessionToken(secret);
-    if (token.length !== expected.length) return false;
-    let diff = 0;
-    for (let i = 0; i < token.length; i++) {
-      diff |= token.charCodeAt(i) ^ expected.charCodeAt(i);
-    }
-    return diff === 0;
+    return await timingSafeStringEqual(token, expected);
   } catch {
     return false;
   }
