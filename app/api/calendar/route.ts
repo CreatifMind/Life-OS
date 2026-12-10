@@ -48,6 +48,7 @@ export async function PATCH(req: Request) {
     const {
       id,
       oldTitle,
+      oldDate,
       isRecurring,
       title,
       startTime,
@@ -81,6 +82,7 @@ export async function PATCH(req: Request) {
     const { event, deletedOld } = await updateAppleCalendarEvent({
       uid: id ? String(id) : undefined,
       oldTitle: oldTitle ? String(oldTitle) : undefined,
+      oldDate: oldDate ? String(oldDate) : undefined,
       title: String(title),
       startTime: startDateObj.toISOString(),
       endTime: endDateObj.toISOString(),
@@ -94,7 +96,14 @@ export async function PATCH(req: Request) {
 
     return NextResponse.json({ success: true, event, deletedOld });
   } catch (err: any) {
-    const status = /recurring/i.test(err?.message || '') ? 400 : 500;
+    const msg = err?.message || '';
+    const status = /recurring/i.test(msg)
+      ? 400
+      : /not found/i.test(msg)
+      ? 404
+      : /multiple matching/i.test(msg)
+      ? 409
+      : 500;
     return NextResponse.json({ success: false, error: err.message }, { status });
   }
 }
@@ -102,7 +111,7 @@ export async function PATCH(req: Request) {
 export async function DELETE(req: Request) {
   try {
     const body = await req.json();
-    const { id, title, isRecurring } = body || {};
+    const { id, title, targetDate, startDate, startTime, isRecurring } = body || {};
 
     if (isRecurring) {
       return NextResponse.json(
@@ -114,11 +123,27 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ success: false, error: 'Missing event id or title' }, { status: 400 });
     }
 
-    const result = await deleteAppleCalendarEventByUid(String(id || ''), title ? String(title) : undefined);
+    const resolvedDate = targetDate || startDate || startTime;
+    const result = await deleteAppleCalendarEventByUid(
+      String(id || ''),
+      title ? String(title) : undefined,
+      30,
+      120,
+      resolvedDate ? String(resolvedDate) : undefined
+    );
     if (result.skippedRecurring) {
       return NextResponse.json(
         { success: false, error: 'Recurring events cannot be deleted from Life OS. Delete the series in Apple Calendar.' },
         { status: 400 }
+      );
+    }
+    if (result.ambiguousCount && result.ambiguousCount > 1) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Multiple matching events (${result.ambiguousCount}) found in Apple Calendar. Refusing ambiguous delete.`,
+        },
+        { status: 409 }
       );
     }
     if (result.deletedCount === 0) {

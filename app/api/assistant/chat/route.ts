@@ -243,6 +243,7 @@ ${USER_NAME} asks: "${message}"
 
       for (const e of events) {
         const et = e.title.trim().toLowerCase();
+        if (!et) continue;
         let score = 0;
         if (et === needle) score = 100;
         else if (et.includes(needle) || needle.includes(et)) score = 40;
@@ -349,6 +350,7 @@ ${USER_NAME} asks: "${message}"
             const { event } = await updateAppleCalendarEvent({
               uid: matchedCalEvt.id,
               oldTitle: matchedCalEvt.title,
+              oldDate: matchedCalEvt.startDate || matchedCalEvt.startTime,
               title: newTitle,
               startTime: matchedCalEvt.startTime,
               endTime: matchedCalEvt.endTime,
@@ -430,13 +432,25 @@ ${USER_NAME} asks: "${message}"
 
         try {
           const delResult = matchedOrig?.id
-            ? await deleteAppleCalendarEventByUid(matchedOrig.id, matchedOrig.title)
-            : await deleteAppleCalendarEventByTitle(targetTitle);
+            ? await deleteAppleCalendarEventByUid(
+                matchedOrig.id,
+                matchedOrig.title,
+                30,
+                120,
+                matchedOrig.startDate || matchedOrig.startTime
+              )
+            : await deleteAppleCalendarEventByTitle(targetTitle, 30, 120, existingDate);
           if (delResult.skippedRecurring) {
             actionResults.push({
               status: 'skipped',
               label: `"${targetTitle}" is recurring`,
               detail: 'Delete recurring series in Apple Calendar.',
+            });
+          } else if (delResult.ambiguousCount && delResult.ambiguousCount > 1) {
+            actionResults.push({
+              status: 'error',
+              label: `Multiple events match "${targetTitle}"`,
+              detail: `Found ${delResult.ambiguousCount} matching events. Specify the exact date so I delete the right one.`,
             });
           } else if (delResult.deletedCount > 0) {
             mutatedCalendar = true;
@@ -510,6 +524,7 @@ ${USER_NAME} asks: "${message}"
           const { event } = await updateAppleCalendarEvent({
             uid: matchedOrig?.id,
             oldTitle: matchedOrig?.title || existingTitle,
+            oldDate: matchedOrig ? matchedOrig.startDate || matchedOrig.startTime : existingDate,
             title: newTitle || existingTitle,
             startTime,
             endTime,

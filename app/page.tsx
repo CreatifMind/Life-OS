@@ -375,6 +375,7 @@ export default function DashboardPage() {
       body: JSON.stringify({
         id: oldEvent.id,
         oldTitle: oldEvent.title,
+        oldDate: oldEvent.startDate || oldEvent.startTime,
         isRecurring: oldEvent.isRecurring,
         ...payload,
       }),
@@ -396,6 +397,7 @@ export default function DashboardPage() {
       body: JSON.stringify({
         id: eventToDelete.id,
         title: eventToDelete.title,
+        targetDate: eventToDelete.startDate || eventToDelete.startTime,
         isRecurring: eventToDelete.isRecurring,
       }),
     });

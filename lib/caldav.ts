@@ -613,23 +613,63 @@ interface MatchedResource {
   uid: string;
   summary: string;
   hasRrule: boolean;
-  isExactTitle: boolean;
+  startDate?: string;
+  endDate?: string;
+  isAllDay?: boolean;
 }
 
-async function findMatchingCalendarResources(opts: {
-  uid?: string;
-  title?: string;
-  daysPast?: number;
-  daysFuture?: number;
-}): Promise<MatchedResource[]> {
+function normalizeTargetDate(value?: string): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  return toMytYmd(parsed.toISOString());
+}
+
+function doesEventMatchDate(
+  targetDate: string,
+  startDate?: string,
+  endDate?: string,
+  isAllDay?: boolean
+): boolean {
+  if (!startDate) return false;
+  if (isAllDay) {
+    const inclusiveEnd = endDate && endDate >= startDate ? endDate : startDate;
+    return targetDate >= startDate && targetDate <= inclusiveEnd;
+  }
+  return startDate === targetDate;
+}
+
+async function findMatchingCalendarResources(
+  opts: {
+    uid?: string;
+    title?: string;
+    targetDate?: string;
+    daysPast?: number;
+    daysFuture?: number;
+  },
+  allowRediscover = true
+): Promise<MatchedResource[]> {
   const { calendars } = await discoverCollections();
   const baseUid = (opts.uid || '').split('::')[0].trim();
   const needle = (opts.title || '').trim().toLowerCase();
+  const normalizedTargetDate = normalizeTargetDate(opts.targetDate);
   if (!baseUid && !needle) return [];
 
   const now = new Date();
-  const startRange = new Date(now.getTime() - (opts.daysPast ?? 30) * 24 * 60 * 60 * 1000).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  const endRange = new Date(now.getTime() + (opts.daysFuture ?? 120) * 24 * 60 * 60 * 1000).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  let startMs = now.getTime() - (opts.daysPast ?? 30) * DAY_MS;
+  let endMs = now.getTime() + (opts.daysFuture ?? 120) * DAY_MS;
+  if (normalizedTargetDate) {
+    const targetMs = Date.parse(`${normalizedTargetDate}T00:00:00Z`);
+    if (!Number.isNaN(targetMs)) {
+      startMs = Math.min(startMs, targetMs - 2 * DAY_MS);
+      endMs = Math.max(endMs, targetMs + 2 * DAY_MS);
+    }
+  }
+  const startRange = new Date(startMs).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const endRange = new Date(endMs).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
 
   const reportBody = `<?xml version="1.0" encoding="utf-8" ?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
@@ -644,12 +684,23 @@ async function findMatchingCalendarResources(opts: {
 </c:calendar-query>`;
 
   const writable = calendars.filter(isWritableCalendar);
+  let sawStaleUrl = false;
   const perCal = await Promise.allSettled(
     writable.map(async cal => {
       const res = await davRequest(cal.url, 'REPORT', {
         'Depth': '1',
         'Content-Type': 'application/xml; charset=utf-8',
       }, reportBody);
+
+      if (res.status === 401 || res.status === 404 || res.status === 410) {
+        sawStaleUrl = true;
+      }
+
+      if (res.status >= 400) {
+        const err = new Error(`CalDAV REPORT failed (HTTP ${res.status})`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
 
       const matches: MatchedResource[] = [];
       const responseBlocks = [...res.text.matchAll(/<(?:[a-zA-Z0-9_-]+:)?response[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?response>/gi)];
@@ -658,15 +709,47 @@ async function findMatchingCalendarResources(opts: {
         const hrefMatch = /<(?:[a-zA-Z0-9_-]+:)?href[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?href>/i.exec(raw);
         if (!hrefMatch) continue;
 
-        const unfolded = stripValarm(unfoldIcs(raw));
-        const uidMatch = /^UID:([^\r\n]+)/im.exec(unfolded);
-        const summaryMatch = /^SUMMARY(?:;[^:]+)?:([^\r\n]+)/im.exec(unfolded);
+        const eventBlocks = [...raw.matchAll(/BEGIN:VEVENT[\s\S]*?END:VEVENT/gi)];
+        if (eventBlocks.length === 0) continue;
+
+        const cleanedEvents = eventBlocks.map(eb => stripValarm(unfoldIcs(eb[0])));
+        const hasRrule = cleanedEvents.some(ev => /^RRULE:/im.test(ev));
+        const primaryEvent =
+          cleanedEvents.find(ev => !/^RECURRENCE-ID(?:;[^:]+)?:/im.test(ev)) || cleanedEvents[0];
+
+        const uidMatch = /^UID:([^\r\n]+)/im.exec(primaryEvent);
+        const summaryMatch = /^SUMMARY(?:;[^:]+)?:([^\r\n]+)/im.exec(primaryEvent);
+        const dtStartMatch = /^DTSTART(;[^:]+)?:([^\r\n]+)/im.exec(primaryEvent);
+        const dtEndMatch = /^DTEND(;[^:]+)?:([^\r\n]+)/im.exec(primaryEvent);
+
         const rawUid = uidMatch ? uidMatch[1].trim() : '';
         const rawSummary = summaryMatch ? unescapeIcs(summaryMatch[1].trim()) : '';
         const lowerSummary = rawSummary.toLowerCase();
 
-        const matchedByUid = Boolean(baseUid && rawUid === baseUid);
-        const matchedByTitle = !baseUid && Boolean(needle && (lowerSummary === needle || lowerSummary.includes(needle) || needle.includes(lowerSummary)));
+        let startDate: string | undefined;
+        let endDate: string | undefined;
+        let isAllDay = false;
+        if (dtStartMatch) {
+          const startParsed = parseIcsDate(dtStartMatch[2], dtStartMatch[1] || '');
+          const endParsed = dtEndMatch
+            ? parseIcsDate(dtEndMatch[2], dtEndMatch[1] || '')
+            : startParsed;
+          isAllDay = startParsed.isAllDay;
+          if (startParsed.isAllDay && startParsed.ymd) {
+            startDate = startParsed.ymd;
+            const exclusiveEndYmd = endParsed.ymd || shiftYmdDays(startDate, 1);
+            endDate = exclusiveEndYmd > startDate ? shiftYmdDays(exclusiveEndYmd, -1) : startDate;
+          } else {
+            startDate = toMytYmd(startParsed.iso);
+            endDate = startDate;
+          }
+        }
+
+        const matchedByUid = Boolean(baseUid && rawUid && rawUid === baseUid);
+        const matchedByTitle =
+          !baseUid &&
+          Boolean(needle && lowerSummary && lowerSummary === needle) &&
+          (!normalizedTargetDate || doesEventMatchDate(normalizedTargetDate, startDate, endDate, isAllDay));
 
         if (matchedByUid || matchedByTitle) {
           matches.push({
@@ -674,8 +757,10 @@ async function findMatchingCalendarResources(opts: {
             itemUrl: resolveUrl(cal.url, hrefMatch[1].trim()),
             uid: rawUid,
             summary: rawSummary,
-            hasRrule: /^RRULE:/im.test(unfolded),
-            isExactTitle: Boolean(needle && lowerSummary === needle),
+            hasRrule,
+            startDate,
+            endDate,
+            isAllDay,
           });
         }
       }
@@ -683,81 +768,102 @@ async function findMatchingCalendarResources(opts: {
     })
   );
 
+  if (sawStaleUrl && allowRediscover) {
+    await invalidateCollectionsCache();
+    await discoverCollections(true);
+    return findMatchingCalendarResources(opts, false);
+  }
+
   const all: MatchedResource[] = [];
-  for (const r of perCal) {
-    if (r.status === 'fulfilled') all.push(...r.value);
+  const failedCalendars: FailedCalendar[] = [];
+  perCal.forEach((r, idx) => {
+    const cal = writable[idx];
+    if (r.status === 'fulfilled') {
+      all.push(...r.value);
+    } else {
+      const reason = r.reason as (Error & { status?: number }) | undefined;
+      failedCalendars.push({
+        name: cal.name,
+        error: reason?.message || `Failed to query calendar "${cal.name}"`,
+        ...(typeof reason?.status === 'number' ? { status: reason.status } : {}),
+      });
+    }
+  });
+
+  if (failedCalendars.length > 0 && (!baseUid || all.length === 0)) {
+    throw new Error(
+      `Apple Calendar lookup failed (${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')})`
+    );
   }
-  if (!baseUid && all.some(m => m.isExactTitle)) {
-    return all.filter(m => m.isExactTitle);
-  }
+
   return all;
 }
 
 export async function deleteAppleCalendarEventByTitle(
   matchTitle: string,
   daysPast = 30,
-  daysFuture = 120
-): Promise<{ deletedCount: number; deletedCalendar?: string; skippedRecurring?: boolean }> {
-  const matches = await findMatchingCalendarResources({ title: matchTitle, daysPast, daysFuture });
+  daysFuture = 120,
+  targetDate?: string
+): Promise<{ deletedCount: number; deletedCalendar?: string; skippedRecurring?: boolean; ambiguousCount?: number }> {
+  const matches = await findMatchingCalendarResources({ title: matchTitle, targetDate, daysPast, daysFuture });
   if (matches.length === 0) return { deletedCount: 0 };
+  if (matches.length > 1) {
+    return { deletedCount: 0, ambiguousCount: matches.length };
+  }
 
-  if (matches.some(m => m.hasRrule)) {
+  const target = matches[0];
+  if (target.hasRrule) {
     return { deletedCount: 0, skippedRecurring: true };
   }
 
-  let deletedCount = 0;
-  let deletedCalendar: string | undefined;
-  await Promise.all(
-    matches.map(async m => {
-      const delRes = await davRequest(m.itemUrl, 'DELETE');
-      if (delRes.status < 400) {
-        deletedCount += 1;
-        deletedCalendar = m.calendarName;
-      }
-    })
-  );
+  const delRes = await davRequest(target.itemUrl, 'DELETE');
+  if (delRes.status < 400) {
+    return { deletedCount: 1, deletedCalendar: target.calendarName };
+  }
 
-  return { deletedCount, deletedCalendar };
+  return { deletedCount: 0 };
 }
 
 export async function deleteAppleCalendarEventByUid(
   eventUid: string,
   fallbackTitle?: string,
   daysPast = 30,
-  daysFuture = 120
-): Promise<{ deletedCount: number; deletedCalendar?: string; skippedRecurring?: boolean }> {
-  let matches = await findMatchingCalendarResources({ uid: eventUid, daysPast, daysFuture });
+  daysFuture = 120,
+  targetDate?: string
+): Promise<{ deletedCount: number; deletedCalendar?: string; skippedRecurring?: boolean; ambiguousCount?: number }> {
+  let matches = eventUid.trim()
+    ? await findMatchingCalendarResources({ uid: eventUid, targetDate, daysPast, daysFuture })
+    : [];
   if (matches.length === 0 && fallbackTitle) {
-    matches = await findMatchingCalendarResources({ title: fallbackTitle, daysPast, daysFuture });
+    matches = await findMatchingCalendarResources({ title: fallbackTitle, targetDate, daysPast, daysFuture });
   }
   if (matches.length === 0) return { deletedCount: 0 };
+  if (matches.length > 1) {
+    return { deletedCount: 0, ambiguousCount: matches.length };
+  }
 
-  if (matches.some(m => m.hasRrule)) {
+  const target = matches[0];
+  if (target.hasRrule) {
     return { deletedCount: 0, skippedRecurring: true };
   }
 
-  let deletedCount = 0;
-  let deletedCalendar: string | undefined;
-  await Promise.all(
-    matches.map(async m => {
-      const delRes = await davRequest(m.itemUrl, 'DELETE');
-      if (delRes.status < 400) {
-        deletedCount += 1;
-        deletedCalendar = m.calendarName;
-      }
-    })
-  );
+  const delRes = await davRequest(target.itemUrl, 'DELETE');
+  if (delRes.status < 400) {
+    return { deletedCount: 1, deletedCalendar: target.calendarName };
+  }
 
-  return { deletedCount, deletedCalendar };
+  return { deletedCount: 0 };
 }
 
 /**
  * Non-destructive calendar event update (create-before-delete):
- * Refuses recurring RRULE events, writes the replacement first, and only deletes the old copy after PUT succeeds.
+ * Refuses missing, ambiguous, or recurring RRULE events, writes the replacement first,
+ * and only deletes the old copy after PUT succeeds.
  */
 export async function updateAppleCalendarEvent(input: {
   uid?: string;
   oldTitle?: string;
+  oldDate?: string;
   title: string;
   startTime: string;
   endTime: string;
@@ -769,17 +875,27 @@ export async function updateAppleCalendarEvent(input: {
   calendarName?: string;
 }): Promise<{ event: CalendarEvent; deletedOld: number }> {
   let oldMatches = input.uid
-    ? await findMatchingCalendarResources({ uid: input.uid })
+    ? await findMatchingCalendarResources({ uid: input.uid, targetDate: input.oldDate })
     : [];
   if (oldMatches.length === 0 && input.oldTitle) {
-    oldMatches = await findMatchingCalendarResources({ title: input.oldTitle });
+    oldMatches = await findMatchingCalendarResources({ title: input.oldTitle, targetDate: input.oldDate });
   }
 
-  if (oldMatches.some(m => m.hasRrule)) {
+  if (oldMatches.length === 0) {
+    throw new Error('Original event not found in Apple Calendar. Update aborted to avoid creating a duplicate.');
+  }
+  if (oldMatches.length > 1) {
+    throw new Error(
+      `Multiple matching events (${oldMatches.length}) found in Apple Calendar. Specify the exact date or edit directly in Apple Calendar.`
+    );
+  }
+
+  const original = oldMatches[0];
+  if (original.hasRrule) {
     throw new Error('Recurring events cannot be modified from Life OS. Please edit the series in Apple Calendar.');
   }
 
-  const targetCalName = input.calendarName || oldMatches[0]?.calendarName;
+  const targetCalName = input.calendarName || original.calendarName;
 
   // Create new replacement first so any iCloud PUT failure leaves original event intact
   const event = await createAppleCalendarEvent({
@@ -795,14 +911,8 @@ export async function updateAppleCalendarEvent(input: {
   });
 
   let deletedOld = 0;
-  if (oldMatches.length > 0) {
-    await Promise.all(
-      oldMatches.map(async m => {
-        const delRes = await davRequest(m.itemUrl, 'DELETE');
-        if (delRes.status < 400) deletedOld += 1;
-      })
-    );
-  }
+  const delRes = await davRequest(original.itemUrl, 'DELETE');
+  if (delRes.status < 400) deletedOld = 1;
 
   return { event, deletedOld };
 }
