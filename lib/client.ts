@@ -1,4 +1,4 @@
-import { CalendarEvent, SyncHealthStatus } from './types';
+import type { CalendarEvent, EmailThread, ReminderTask, SyncHealthStatus } from './types';
 
 /**
  * Safely fetches JSON from an API route without letting Safari/WebKit throw
@@ -233,4 +233,57 @@ export function mergeCalendarEventsOnSync(
   }
 
   return previousEvents.length > 0 ? previousEvents : incomingEvents;
+}
+
+/**
+ * Preserves previously loaded reminders when reminders sync fails,
+ * instead of clearing the Reminders UI with an empty array.
+ */
+export function mergeRemindersOnSync(
+  previousReminders: ReminderTask[],
+  incomingReminders: ReminderTask[],
+  remindersHealth?: SyncHealthStatus['appleReminders']
+): ReminderTask[] {
+  if (!remindersHealth || remindersHealth.status !== 'ERROR') {
+    return incomingReminders;
+  }
+
+  return previousReminders.length > 0 ? previousReminders : incomingReminders;
+}
+
+/**
+ * Builds the POST payload for /api/briefing/generate while avoiding sending an empty
+ * reminders list when reminders sync failed.
+ */
+export function buildBriefingPayload(
+  data: { events: CalendarEvent[]; reminders: ReminderTask[]; emails: EmailThread[] },
+  timeZone: string,
+  remindersHealth?: SyncHealthStatus['appleReminders']
+): {
+  timeZone: string;
+  events: CalendarEvent[];
+  reminders?: ReminderTask[];
+  emails: EmailThread[];
+  remindersSyncFailed?: boolean;
+} {
+  const remindersFailed = remindersHealth?.status === 'ERROR';
+  const payload: {
+    timeZone: string;
+    events: CalendarEvent[];
+    reminders?: ReminderTask[];
+    emails: EmailThread[];
+    remindersSyncFailed?: boolean;
+  } = {
+    timeZone,
+    events: data.events,
+    emails: data.emails,
+  };
+
+  if (!remindersFailed || data.reminders.length > 0) {
+    payload.reminders = data.reminders;
+  } else {
+    payload.remindersSyncFailed = true;
+  }
+
+  return payload;
 }

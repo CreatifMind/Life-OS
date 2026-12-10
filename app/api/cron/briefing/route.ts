@@ -52,11 +52,14 @@ async function runCronBriefing(): Promise<NextResponse> {
     ]);
 
     const events = eventsResult.status === 'fulfilled' ? eventsResult.value : [];
+    const remindersUnavailable = remindersResult.status === 'rejected';
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
     const emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
 
     // 3. Synthesize executive briefing with Gemini AI
-    const briefing = await generateDailyBriefing(events, reminders, emails);
+    const briefing = await generateDailyBriefing(events, reminders, emails, undefined, {
+      remindersUnavailable,
+    });
 
     // 4. Persist to Supabase PostgreSQL
     await saveBriefingToDb(briefing);

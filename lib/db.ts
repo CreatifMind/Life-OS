@@ -112,15 +112,28 @@ export async function logSyncAudit(service: string, success: boolean, details?: 
   );
 }
 
-export async function getAppSetting(key: string): Promise<string | null> {
+export async function getAppSetting(
+  key: string,
+  options?: { throwOnError?: boolean }
+): Promise<string | null> {
   const p = getPool();
-  if (!p) return null;
+  if (!p) {
+    if (options?.throwOnError) {
+      throw new Error('Database connection is not configured.');
+    }
+    return null;
+  }
   try {
     const res = await p.query(`SELECT value FROM app_settings WHERE key = $1 LIMIT 1`, [key]);
     if (res.rows.length === 0) return null;
     return res.rows[0].value;
   } catch (err: any) {
     console.warn(`Could not read setting ${key} from Supabase:`, err.message);
+    if (options?.throwOnError) {
+      throw new Error(
+        `Failed to read ${key} from database: ${err?.message || 'Unknown database error'}`
+      );
+    }
     return null;
   }
 }
@@ -143,12 +156,21 @@ export async function saveSyncedReminders(reminders: any[]): Promise<void> {
   await saveAppSetting('SYNCED_REMINDERS', JSON.stringify(reminders));
 }
 
-export async function getSyncedReminders(): Promise<any[]> {
-  const raw = await getAppSetting('SYNCED_REMINDERS');
+export async function getSyncedReminders(options?: { throwOnError?: boolean }): Promise<any[]> {
+  const raw = await getAppSetting('SYNCED_REMINDERS', options);
   if (!raw) return [];
   try {
-    return JSON.parse(raw);
-  } catch {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error('Synced reminders data is not an array.');
+    }
+    return parsed;
+  } catch (err: any) {
+    if (options?.throwOnError) {
+      throw new Error(
+        `Failed to parse synced reminders: ${err?.message || 'Invalid JSON'}`
+      );
+    }
     return [];
   }
 }
