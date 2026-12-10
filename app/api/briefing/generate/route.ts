@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { fetchLiveCalendarEvents, fetchLiveReminders } from '@/lib/caldav';
+import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders, FailedCalendar } from '@/lib/caldav';
 import { fetchRecentEmails } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, getLatestBriefingFromDb } from '@/lib/db';
@@ -18,17 +18,30 @@ async function generateAndPersistBriefing(body?: any) {
   let reminders: ReminderTask[] = hasClientReminders ? body.reminders : [];
   let emails: EmailThread[] = hasClientEmails ? body.emails : [];
   let remindersUnavailable = clientRemindersSyncFailed && !hasClientReminders;
+  let failedCalendars: FailedCalendar[] = [];
+  let calendarUnavailable = false;
 
   const fetches: Array<Promise<void>> = [];
 
   if (!hasClientEvents) {
     fetches.push(
-      fetchLiveCalendarEvents(14, 60)
-        .then(val => {
-          events = val;
+      fetchLiveCalendarEventsWithStatus(14, 60)
+        .then(result => {
+          events = result.events;
+          failedCalendars = result.failedCalendars;
+          if (result.failedCalendars.length > 0) {
+            const allFailed =
+              result.totalCalendars > 0 && result.failedCalendars.length >= result.totalCalendars;
+            calendarUnavailable = allFailed;
+            console.warn(
+              `[Briefing] Calendar sync ${allFailed ? 'failed' : 'partially failed'} (${result.failedCalendars.length}/${result.totalCalendars}): ${result.failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')}`
+            );
+          }
         })
-        .catch(() => {
+        .catch(err => {
+          console.warn('[Briefing] Calendar sync failed:', err?.message || err);
           events = [];
+          calendarUnavailable = true;
         })
     );
   }
@@ -64,12 +77,15 @@ async function generateAndPersistBriefing(body?: any) {
 
   const briefing = await generateDailyBriefing(events, reminders, emails, timeZone, {
     remindersUnavailable,
+    calendarUnavailable,
+    failedCalendars: failedCalendars.map(f => f.name),
   });
   await saveBriefingToDb(briefing);
 
   return NextResponse.json({
     success: true,
     briefing,
+    ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
   });
 }
 

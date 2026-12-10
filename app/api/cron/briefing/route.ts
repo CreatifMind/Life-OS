@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchLiveCalendarEvents, fetchLiveReminders } from '@/lib/caldav';
+import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders } from '@/lib/caldav';
 import { fetchRecentEmails, sendBriefingEmail } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, logSyncAudit } from '@/lib/db';
@@ -46,12 +46,27 @@ async function runCronBriefing(): Promise<NextResponse> {
 
     // 2. Fetch ground-truth data from Apple CalDAV and Gmail
     const [eventsResult, remindersResult, emailsResult] = await Promise.allSettled([
-      fetchLiveCalendarEvents(14, 60),
+      fetchLiveCalendarEventsWithStatus(14, 60),
       fetchLiveReminders(),
       fetchRecentEmails(10),
     ]);
 
-    const events = eventsResult.status === 'fulfilled' ? eventsResult.value : [];
+    const calendarPayload = eventsResult.status === 'fulfilled' ? eventsResult.value : null;
+    const events = calendarPayload ? calendarPayload.events : [];
+    const failedCalendars = calendarPayload ? calendarPayload.failedCalendars : [];
+    const totalCalendars = calendarPayload ? calendarPayload.totalCalendars : 0;
+    const calendarUnavailable =
+      eventsResult.status === 'rejected' ||
+      (totalCalendars > 0 && failedCalendars.length >= totalCalendars);
+
+    if (eventsResult.status === 'rejected') {
+      console.warn('[CRON] Calendar sync failed:', eventsResult.reason?.message || eventsResult.reason);
+    } else if (failedCalendars.length > 0) {
+      console.warn(
+        `[CRON] Calendar sync ${calendarUnavailable ? 'failed' : 'partially failed'} (${failedCalendars.length}/${totalCalendars}): ${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')}`
+      );
+    }
+
     const remindersUnavailable = remindersResult.status === 'rejected';
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
     const emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
@@ -59,6 +74,8 @@ async function runCronBriefing(): Promise<NextResponse> {
     // 3. Synthesize executive briefing with Gemini AI
     const briefing = await generateDailyBriefing(events, reminders, emails, undefined, {
       remindersUnavailable,
+      calendarUnavailable,
+      failedCalendars: failedCalendars.map(f => f.name),
     });
 
     // 4. Persist to Supabase PostgreSQL
@@ -83,6 +100,8 @@ async function runCronBriefing(): Promise<NextResponse> {
     await logSyncAudit('CRON_DAILY_BRIEFING', true, {
       briefingId: briefing.id,
       eventsCount: events.length,
+      failedCalendars: failedCalendars.length > 0 ? failedCalendars : undefined,
+      calendarUnavailable: calendarUnavailable || undefined,
       remindersCount: reminders.length,
       emailsCount: emails.length,
       emailDispatched,
@@ -99,6 +118,7 @@ async function runCronBriefing(): Promise<NextResponse> {
       topPriorities: briefing.topPriorities,
       emailDispatched,
       emailError,
+      ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
     });
   } catch (err: any) {
     console.error('[CRON ERROR]', err);
