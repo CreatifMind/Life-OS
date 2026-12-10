@@ -7,6 +7,30 @@ import { EmailThread, DailyBriefing, ConnectedGmailAccount, ReminderTask } from 
 import { getAppSetting, saveAppSetting } from './db';
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+const GMAIL_API_TIMEOUT_MS = 10000;
+
+async function parseJsonObjectSafe(res: Response): Promise<Record<string, any> | null> {
+  try {
+    const data = await res.json();
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildGmailErrorMessage(prefix: string, res: Response, data: Record<string, any> | null): string {
+  const apiError = data?.error && typeof data.error === 'object' ? data.error : null;
+  const code = apiError?.code || res.status;
+  const detail =
+    apiError?.message ||
+    (typeof data?.error === 'string' ? data.error : '') ||
+    (!res.ok ? res.statusText || 'Request failed' : 'Invalid JSON response');
+  return `${prefix} (${code}): ${detail}`;
+}
+
+function sanitizeMimeHeaderValue(value: string): string {
+  return String(value ?? '').replace(/[\r\n\0]+/g, '').trim();
+}
 
 function getGoogleClientId(): string {
   return process.env.GOOGLE_CLIENT_ID || '';
@@ -70,20 +94,22 @@ export async function fetchGoogleAccountEmail(accessToken: string): Promise<stri
   try {
     const res = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     });
     if (res.ok) {
-      const info = await res.json();
-      if (info.email) return String(info.email).toLowerCase();
+      const info = await parseJsonObjectSafe(res);
+      if (info?.email) return String(info.email).toLowerCase();
     }
   } catch {}
 
   try {
     const profileRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     });
     if (profileRes.ok) {
-      const profile = await profileRes.json();
-      if (profile.emailAddress) return String(profile.emailAddress).toLowerCase();
+      const profile = await parseJsonObjectSafe(profileRes);
+      if (profile?.emailAddress) return String(profile.emailAddress).toLowerCase();
     }
   } catch {}
 
@@ -208,7 +234,7 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     body: new URLSearchParams({
       client_id: clientId,
       client_secret: clientSecret,
@@ -217,9 +243,13 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
     }),
   });
 
-  const data = await res.json();
-  if (data.error || !data.access_token) {
-    throw new Error(`Failed to refresh Google access token: ${data.error_description || data.error}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error || !data.access_token) {
+    const detail =
+      data?.error_description ||
+      (typeof data?.error === 'string' ? data.error : data?.error?.message) ||
+      (!res.ok ? res.statusText || `HTTP ${res.status}` : 'Invalid token response');
+    throw new Error(`Failed to refresh Google access token: ${detail}`);
   }
 
   tokenCache.set(activeRefreshToken, {
@@ -239,8 +269,8 @@ export async function hasGmailSendScope(): Promise<boolean> {
         { signal: AbortSignal.timeout(6000) }
       );
       if (!res.ok) return false;
-      const info = await res.json();
-      return String(info.scope || '').includes('gmail.send');
+      const info = await parseJsonObjectSafe(res);
+      return Boolean(info && String(info.scope || '').includes('gmail.send'));
     };
 
     if (accounts.length === 0) {
@@ -565,8 +595,8 @@ async function resolveInlineCidDataUris(
         }
       );
       if (!res.ok) return null;
-      const data = await res.json();
-      if (data.error || !data.data) return null;
+      const data = await parseJsonObjectSafe(res);
+      if (!data || data.error || !data.data) return null;
       const normalized = normalizeBase64UrlToStandard(String(data.data));
       const bytes = estimateBase64ByteLength(normalized);
       if (bytes <= 0 || bytes > MAX_INLINE_CID_BYTES) return null;
@@ -693,11 +723,12 @@ export async function fetchEmailDetail(rawId: string, accountEmail?: string): Pr
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}?format=full`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
   });
 
-  const msg = await res.json();
-  if (msg.error) {
-    throw new Error(`Gmail fetch error (${msg.error.code}): ${msg.error.message}`);
+  const msg = await parseJsonObjectSafe(res);
+  if (!res.ok || !msg || msg.error) {
+    throw new Error(buildGmailErrorMessage('Gmail fetch error', res, msg));
   }
 
   const headers = msg.payload?.headers || [];
@@ -751,12 +782,18 @@ export async function fetchEmailAttachment(
 
   const res = await fetch(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/attachments/${encodeURIComponent(attachmentId)}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
+    }
   );
 
-  const data = await res.json();
-  if (data.error || !data.data) {
-    throw new Error(`Gmail attachment error: ${data.error?.message || 'Empty attachment'}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error) {
+    throw new Error(buildGmailErrorMessage('Gmail attachment error', res, data));
+  }
+  if (!data.data) {
+    throw new Error('Gmail attachment error: Empty attachment');
   }
 
   const normalized = String(data.data).replace(/-/g, '+').replace(/_/g, '/');
@@ -777,13 +814,13 @@ export async function modifyEmailLabels(
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     body: JSON.stringify({ removeLabelIds }),
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.error) {
-    throw new Error(`Gmail modify error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error) {
+    throw new Error(buildGmailErrorMessage('Gmail modify error', res, data));
   }
   return true;
 }
@@ -797,12 +834,12 @@ export async function trashEmail(rawId: string, accountEmail?: string): Promise<
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.error) {
-    throw new Error(`Gmail trash error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error) {
+    throw new Error(buildGmailErrorMessage('Gmail trash error', res, data));
   }
   return true;
 }
@@ -816,12 +853,12 @@ export async function untrashEmail(rawId: string, accountEmail?: string): Promis
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
   });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.error) {
-    throw new Error(`Gmail untrash error (${data.error?.code || res.status}): ${data.error?.message || res.statusText}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error) {
+    throw new Error(buildGmailErrorMessage('Gmail untrash error', res, data));
   }
 
   // Ensure the restored message returns to Inbox (Gmail's untrash removes TRASH but may not re-apply INBOX)
@@ -835,15 +872,13 @@ export async function untrashEmail(rawId: string, accountEmail?: string): Promis
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
         },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
         body: JSON.stringify({ addLabelIds: ['INBOX'] }),
       }
     );
-    const restoreData = await restoreRes.json().catch(() => ({}));
-    if (!restoreRes.ok || restoreData.error) {
-      throw new Error(
-        `Gmail restore-to-inbox error (${restoreData.error?.code || restoreRes.status}): ${restoreData.error?.message || restoreRes.statusText}`
-      );
+    const restoreData = await parseJsonObjectSafe(restoreRes);
+    if (!restoreRes.ok || !restoreData || restoreData.error) {
+      throw new Error(buildGmailErrorMessage('Gmail restore-to-inbox error', restoreRes, restoreData));
     }
   }
 
@@ -858,13 +893,20 @@ export async function replyToEmail(params: {
   inReplyTo?: string;
   accountEmail?: string;
 }): Promise<boolean> {
+  const safeTo = sanitizeMimeHeaderValue(params.to);
+  if (!safeTo) {
+    throw new Error('Invalid recipient email address');
+  }
+  const safeSubject = sanitizeMimeHeaderValue(params.subject) || '(No Subject)';
+  const safeInReplyTo = params.inReplyTo ? sanitizeMimeHeaderValue(params.inReplyTo) : '';
+
   const { accessToken } = await getAccessTokenForAccount(params.accountEmail);
-  const replySubject = /^re:/i.test(params.subject) ? params.subject : `Re: ${params.subject}`;
+  const replySubject = /^re:/i.test(safeSubject) ? safeSubject : `Re: ${safeSubject}`;
 
   const lines = [
-    `To: ${params.to}`,
+    `To: ${safeTo}`,
     `Subject: =?utf-8?B?${Buffer.from(replySubject).toString('base64')}?=`,
-    ...(params.inReplyTo ? [`In-Reply-To: ${params.inReplyTo}`, `References: ${params.inReplyTo}`] : []),
+    ...(safeInReplyTo ? [`In-Reply-To: ${safeInReplyTo}`, `References: ${safeInReplyTo}`] : []),
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=utf-8',
     '',
@@ -883,15 +925,16 @@ export async function replyToEmail(params: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     body: JSON.stringify({
       raw: encodedMessage,
       threadId: params.threadId,
     }),
   });
 
-  const data = await res.json();
-  if (data.error) {
-    throw new Error(`Gmail reply error (${data.error.code}): ${data.error.message}`);
+  const data = await parseJsonObjectSafe(res);
+  if (!res.ok || !data || data.error) {
+    throw new Error(buildGmailErrorMessage('Gmail reply error', res, data));
   }
   return true;
 }
@@ -902,12 +945,12 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
   const query = encodeURIComponent('in:inbox category:primary is:unread -subject:"Life OS •" -subject:"Executive Daily Briefing"');
   const listRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${maxResults}&q=${query}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
   });
 
-  const listData = await listRes.json();
-  if (listData.error) {
-    throw new Error(`Gmail API error (${account.email}): ${listData.error.message}`);
+  const listData = await parseJsonObjectSafe(listRes);
+  if (!listRes.ok || !listData || listData.error) {
+    throw new Error(buildGmailErrorMessage(`Gmail API error (${account.email})`, listRes, listData));
   }
   const messages = listData.messages || [];
 
@@ -928,7 +971,7 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
   const results = await Promise.allSettled(
     messages.map(async (item: any): Promise<EmailThread | null> => {
       const msgRes = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${item.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           signal: AbortSignal.timeout(8000),
@@ -937,7 +980,8 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
 
       if (!msgRes.ok) return null;
 
-      const msg = await msgRes.json();
+      const msg = await parseJsonObjectSafe(msgRes);
+      if (!msg || msg.error) return null;
       const headers = msg.payload?.headers || [];
 
       const subject = headers.find((h: any) => h.name.toLowerCase() === 'subject')?.value || '(No Subject)';
@@ -1152,17 +1196,22 @@ export async function sendBriefingEmail(
   if (accounts.length === 0) {
     throw new Error('No Google accounts connected');
   }
-  const normalizedRecipient = recipientEmail.trim().toLowerCase();
+  const safeRecipient = sanitizeMimeHeaderValue(recipientEmail);
+  if (!safeRecipient) {
+    throw new Error('Invalid recipient email address');
+  }
+  const normalizedRecipient = safeRecipient.toLowerCase();
   const orderedAccounts = [
     ...accounts.filter(a => a.email.toLowerCase() === normalizedRecipient),
     ...accounts.filter(a => a.email.toLowerCase() !== normalizedRecipient),
   ];
 
   const { subject, htmlBody } = buildBriefingEmailHtml(briefing, openReminders);
+  const safeSubject = sanitizeMimeHeaderValue(subject);
 
   const rawMessage = [
-    `To: ${recipientEmail}`,
-    `Subject: =?utf-8?B?${Buffer.from(subject).toString('base64')}?=`,
+    `To: ${safeRecipient}`,
+    `Subject: =?utf-8?B?${Buffer.from(safeSubject).toString('base64')}?=`,
     'MIME-Version: 1.0',
     'Content-Type: text/html; charset=utf-8',
     '',
@@ -1187,12 +1236,13 @@ export async function sendBriefingEmail(
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
         },
+        signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
         body: JSON.stringify({ raw: encodedMessage }),
       });
 
-      const sendData = await sendRes.json();
-      if (sendData.error) {
-        throw new Error(`Gmail send error (${sendData.error.code}): ${sendData.error.message}`);
+      const sendData = await parseJsonObjectSafe(sendRes);
+      if (!sendRes.ok || !sendData || sendData.error) {
+        throw new Error(buildGmailErrorMessage('Gmail send error', sendRes, sendData));
       }
 
       return true;
