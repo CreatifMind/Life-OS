@@ -3,40 +3,37 @@ import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders } from '@/lib/cal
 import { fetchRecentEmails, sendBriefingEmail } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, logSyncAudit } from '@/lib/db';
-import { COOKIE_NAME, verifySessionToken } from '@/lib/auth';
+import { COOKIE_NAME, timingSafeStringEqual, verifySessionToken } from '@/lib/auth';
 
 export const maxDuration = 30; // Max execution timeout for Vercel Hobby serverless
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function hasValidCronSecret(req: NextRequest): boolean {
-  const secrets = [process.env.CRON_SECRET, process.env.SYNC_SECRET].filter(
-    (s): s is string => Boolean(s)
-  );
+async function hasValidCronSecret(req: NextRequest): Promise<boolean> {
+  const secrets = [process.env.CRON_SECRET, process.env.SYNC_SECRET]
+    .map(s => s?.trim())
+    .filter((s): s is string => Boolean(s));
   if (secrets.length === 0) return false;
 
   const authHeader = req.headers.get('authorization') || '';
   const querySecret = req.nextUrl.searchParams.get('secret') || '';
-  const headerSecret = req.headers.get('x-cron-secret') || req.headers.get('x-sync-secret') || '';
+  const cronHeader = req.headers.get('x-cron-secret') || '';
+  const syncHeader = req.headers.get('x-sync-secret') || '';
 
-  return secrets.some(
-    secret =>
-      timingSafeStringEqual(authHeader, `Bearer ${secret}`) ||
-      timingSafeStringEqual(querySecret, secret) ||
-      timingSafeStringEqual(headerSecret, secret)
-  );
+  for (const secret of secrets) {
+    if (
+      (authHeader && (await timingSafeStringEqual(authHeader, `Bearer ${secret}`))) ||
+      (querySecret && (await timingSafeStringEqual(querySecret, secret))) ||
+      (cronHeader && (await timingSafeStringEqual(cronHeader, secret))) ||
+      (syncHeader && (await timingSafeStringEqual(syncHeader, secret)))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function hasValidDashboardSession(req: NextRequest): Promise<boolean> {
   const dashPass = process.env.DASHBOARD_PASSWORD;
-  if (!dashPass) return false;
+  if (!dashPass?.trim()) return false;
   return verifySessionToken(req.cookies.get(COOKIE_NAME)?.value, dashPass);
 }
 
@@ -129,7 +126,7 @@ async function runCronBriefing(): Promise<NextResponse> {
 
 export async function GET(req: NextRequest) {
   // GET triggers (e.g. Vercel Cron) must present a non-cookie secret; never trust session cookies on GET.
-  if (!hasValidCronSecret(req)) {
+  if (!(await hasValidCronSecret(req))) {
     return NextResponse.json({ error: 'Unauthorized cron invocation' }, { status: 401 });
   }
   return runCronBriefing();
@@ -137,10 +134,12 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const hasAnyAuthConfig = Boolean(
-    process.env.CRON_SECRET || process.env.SYNC_SECRET || process.env.DASHBOARD_PASSWORD
+    process.env.CRON_SECRET?.trim() ||
+    process.env.SYNC_SECRET?.trim() ||
+    process.env.DASHBOARD_PASSWORD?.trim()
   );
   const authorized =
-    hasValidCronSecret(req) ||
+    (await hasValidCronSecret(req)) ||
     (await hasValidDashboardSession(req)) ||
     (!hasAnyAuthConfig && process.env.NODE_ENV !== 'production');
 

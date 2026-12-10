@@ -1,13 +1,47 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAppSetting, saveAppSetting } from '@/lib/db';
 import { fetchGoogleAccountEmail, saveConnectedGoogleAccount } from '@/lib/gmail';
+import {
+  OAUTH_STATE_COOKIE_NAME,
+  getOAuthStateSecret,
+  verifyOAuthStateCookie,
+} from '@/lib/auth';
+
+export const dynamic = 'force-dynamic';
+
+function redirectWithClearedState(req: NextRequest, target: string): NextResponse {
+  const res = NextResponse.redirect(new URL(target, req.url));
+  res.headers.set('Cache-Control', 'no-store');
+  res.cookies.set(OAUTH_STATE_COOKIE_NAME, '', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/api/auth/callback/google',
+    maxAge: 0,
+  });
+  return res;
+}
 
 export async function GET(req: NextRequest) {
+  const stateParam = req.nextUrl.searchParams.get('state');
+  const stateCookie = req.cookies.get(OAUTH_STATE_COOKIE_NAME)?.value;
+  const stateSecret = getOAuthStateSecret();
+
+  if (!(await verifyOAuthStateCookie(stateCookie, stateParam, stateSecret))) {
+    return redirectWithClearedState(
+      req,
+      `/?auth=failed&error=${encodeURIComponent('Invalid or expired OAuth state. Please try connecting again.')}`
+    );
+  }
+
   const code = req.nextUrl.searchParams.get('code');
   const error = req.nextUrl.searchParams.get('error');
 
   if (error || !code) {
-    return NextResponse.redirect(new URL(`/?auth=failed&error=${error || 'No code provided'}`, req.url));
+    return redirectWithClearedState(
+      req,
+      `/?auth=failed&error=${encodeURIComponent(error || 'No code provided')}`
+    );
   }
 
   const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -33,8 +67,9 @@ export async function GET(req: NextRequest) {
 
     if (data.error || !data.refresh_token) {
       console.error('OAuth token exchange error:', data);
-      return NextResponse.redirect(
-        new URL(`/?auth=failed&error=${encodeURIComponent(data.error_description || data.error || 'No refresh token returned')}`, req.url)
+      return redirectWithClearedState(
+        req,
+        `/?auth=failed&error=${encodeURIComponent(data.error_description || data.error || 'No refresh token returned')}`
       );
     }
 
@@ -43,8 +78,9 @@ export async function GET(req: NextRequest) {
     const accountEmail = await fetchGoogleAccountEmail(data.access_token);
 
     if (!accountEmail || !accountEmail.includes('@')) {
-      return NextResponse.redirect(
-        new URL(`/?auth=failed&error=${encodeURIComponent('Could not resolve Google account email address')}`, req.url)
+      return redirectWithClearedState(
+        req,
+        `/?auth=failed&error=${encodeURIComponent('Could not resolve Google account email address')}`
       );
     }
 
@@ -64,13 +100,15 @@ export async function GET(req: NextRequest) {
 
     const hasGmailScope = grantedScopes.includes('gmail.modify') || grantedScopes.includes('gmail.readonly');
 
-    return NextResponse.redirect(
-      new URL(`/?auth=gmail_success&account=${encodeURIComponent(accountEmail)}&scopes=${encodeURIComponent(grantedScopes)}&hasGmail=${hasGmailScope}`, req.url)
+    return redirectWithClearedState(
+      req,
+      `/?auth=gmail_success&account=${encodeURIComponent(accountEmail)}&scopes=${encodeURIComponent(grantedScopes)}&hasGmail=${hasGmailScope}`
     );
   } catch (err: any) {
     console.error('Error exchanging Google authorization code:', err);
-    return NextResponse.redirect(
-      new URL(`/?auth=failed&error=${encodeURIComponent(err.message)}`, req.url)
+    return redirectWithClearedState(
+      req,
+      `/?auth=failed&error=${encodeURIComponent(err.message)}`
     );
   }
 }
