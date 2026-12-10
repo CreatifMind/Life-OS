@@ -6,11 +6,65 @@
 import { EmailThread, DailyBriefing, ConnectedGmailAccount, ReminderTask } from './types';
 import { getAppSetting, saveAppSetting } from './db';
 
-const CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
-const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
-const REFRESH_TOKEN = process.env.GOOGLE_REFRESH_TOKEN || '';
-
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+function getGoogleClientId(): string {
+  return process.env.GOOGLE_CLIENT_ID || '';
+}
+
+function getGoogleClientSecret(): string {
+  return process.env.GOOGLE_CLIENT_SECRET || '';
+}
+
+function getEnvRefreshToken(): string {
+  return process.env.GOOGLE_REFRESH_TOKEN || '';
+}
+
+function parseStoredGoogleAccounts(raw: string | null): {
+  isManagedInDb: boolean;
+  accounts: ConnectedGmailAccount[];
+  shouldPersistCleanup: boolean;
+} {
+  if (raw === null) {
+    return { isManagedInDb: false, accounts: [], shouldPersistCleanup: false };
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return { isManagedInDb: false, accounts: [], shouldPersistCleanup: false };
+    }
+
+    const seen = new Set<string>();
+    const cleaned: ConnectedGmailAccount[] = [];
+    let shouldPersistCleanup = false;
+
+    for (const a of parsed) {
+      if (!a || typeof a.email !== 'string' || typeof a.refreshToken !== 'string') {
+        shouldPersistCleanup = true;
+        continue;
+      }
+      const email = a.email.trim().toLowerCase();
+      // Purge corrupt 'Primary' or non-email placeholder entries
+      if (!email.includes('@') || !a.refreshToken) {
+        shouldPersistCleanup = true;
+        continue;
+      }
+      if (seen.has(email)) {
+        shouldPersistCleanup = true;
+        const idx = cleaned.findIndex(item => item.email.toLowerCase() === email);
+        if (idx >= 0) cleaned[idx] = { ...a, email };
+        continue;
+      }
+      seen.add(email);
+      cleaned.push({ ...a, email });
+    }
+
+    return { isManagedInDb: true, accounts: cleaned, shouldPersistCleanup };
+  } catch {
+    return { isManagedInDb: false, accounts: [], shouldPersistCleanup: false };
+  }
+}
 
 export async function fetchGoogleAccountEmail(accessToken: string): Promise<string> {
   try {
@@ -37,58 +91,31 @@ export async function fetchGoogleAccountEmail(accessToken: string): Promise<stri
 }
 
 export async function getConnectedGoogleAccounts(): Promise<ConnectedGmailAccount[]> {
-  const raw = await getAppSetting('GOOGLE_ACCOUNTS');
-  let accounts: ConnectedGmailAccount[] = [];
-  let shouldPersistCleanup = false;
+  const hasDb = Boolean(process.env.DATABASE_URL);
+  const raw = await getAppSetting('GOOGLE_ACCOUNTS', { throwOnError: hasDb });
+  const parsed = parseStoredGoogleAccounts(raw);
+  const accounts = parsed.accounts;
+  let shouldPersistCleanup = parsed.shouldPersistCleanup;
 
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const seen = new Set<string>();
-        const cleaned: ConnectedGmailAccount[] = [];
-        for (const a of parsed) {
-          if (!a || typeof a.email !== 'string' || typeof a.refreshToken !== 'string') {
-            shouldPersistCleanup = true;
-            continue;
-          }
-          const email = a.email.trim().toLowerCase();
-          // Purge corrupt 'Primary' or non-email placeholder entries
-          if (!email.includes('@') || !a.refreshToken) {
-            shouldPersistCleanup = true;
-            continue;
-          }
-          if (seen.has(email)) {
-            shouldPersistCleanup = true;
-            const idx = cleaned.findIndex(item => item.email.toLowerCase() === email);
-            if (idx >= 0) cleaned[idx] = { ...a, email };
-            continue;
-          }
-          seen.add(email);
-          cleaned.push({ ...a, email });
+  // Backward-compatibility: only import legacy GOOGLE_REFRESH_TOKEN before GOOGLE_ACCOUNTS is managed in DB
+  if (!parsed.isManagedInDb) {
+    const legacyDbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN', { throwOnError: hasDb });
+    const legacyToken = legacyDbToken || getEnvRefreshToken();
+    if (legacyToken && !accounts.some(a => a.refreshToken === legacyToken)) {
+      try {
+        const accessToken = await getFreshAccessToken(legacyToken);
+        const resolvedEmail = (await fetchGoogleAccountEmail(accessToken)).trim().toLowerCase();
+        if (resolvedEmail.includes('@') && !accounts.some(a => a.email.toLowerCase() === resolvedEmail)) {
+          accounts.unshift({
+            email: resolvedEmail,
+            refreshToken: legacyToken,
+            addedAt: new Date().toISOString(),
+          });
+          shouldPersistCleanup = true;
         }
-        accounts = cleaned;
+      } catch {
+        // Legacy token is expired/invalid; never re-inject as a fake 'Primary' account
       }
-    } catch {}
-  }
-
-  // Backward-compatibility: only promote legacy GOOGLE_REFRESH_TOKEN if it actually refreshes to a real email
-  const legacyDbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN');
-  const legacyToken = legacyDbToken || process.env.GOOGLE_REFRESH_TOKEN || REFRESH_TOKEN;
-  if (legacyToken && !accounts.some(a => a.refreshToken === legacyToken)) {
-    try {
-      const accessToken = await getFreshAccessToken(legacyToken);
-      const resolvedEmail = (await fetchGoogleAccountEmail(accessToken)).trim().toLowerCase();
-      if (resolvedEmail.includes('@') && !accounts.some(a => a.email.toLowerCase() === resolvedEmail)) {
-        accounts.unshift({
-          email: resolvedEmail,
-          refreshToken: legacyToken,
-          addedAt: new Date().toISOString(),
-        });
-        shouldPersistCleanup = true;
-      }
-    } catch {
-      // Legacy token is expired/invalid; never re-inject as a fake 'Primary' account
     }
   }
 
@@ -103,6 +130,7 @@ export async function saveConnectedGoogleAccount(email: string, refreshToken: st
   const normalizedEmail = email.trim().toLowerCase();
   const accounts = await getConnectedGoogleAccounts();
   const existingIdx = accounts.findIndex(a => a.email.toLowerCase() === normalizedEmail);
+  const previousRefreshToken = existingIdx >= 0 ? accounts[existingIdx].refreshToken : undefined;
   const entry: ConnectedGmailAccount = {
     email: normalizedEmail,
     refreshToken,
@@ -116,20 +144,36 @@ export async function saveConnectedGoogleAccount(email: string, refreshToken: st
   }
 
   await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(accounts));
+  if (previousRefreshToken) {
+    tokenCache.delete(previousRefreshToken);
+  }
+  tokenCache.delete(refreshToken);
   return accounts;
 }
 
 export async function removeConnectedGoogleAccount(email: string): Promise<ConnectedGmailAccount[]> {
   const normalizedEmail = email.trim().toLowerCase();
   const accounts = await getConnectedGoogleAccounts();
+  const removedAccounts = accounts.filter(a => a.email.toLowerCase() === normalizedEmail);
   const filtered = accounts.filter(a => a.email.toLowerCase() !== normalizedEmail);
   await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(filtered));
 
-  // If the removed account was using the legacy GOOGLE_REFRESH_TOKEN, update/clear it so it doesn't resurrect
+  for (const removed of removedAccounts) {
+    if (removed.refreshToken) {
+      tokenCache.delete(removed.refreshToken);
+    }
+  }
+
+  // Keep legacy GOOGLE_REFRESH_TOKEN aligned with remaining accounts (or clear if removed)
   const legacyDbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN');
-  const removed = accounts.find(a => a.email.toLowerCase() === normalizedEmail);
-  if (removed && legacyDbToken === removed.refreshToken) {
+  if (legacyDbToken && !filtered.some(a => a.refreshToken === legacyDbToken)) {
     await saveAppSetting('GOOGLE_REFRESH_TOKEN', filtered[0]?.refreshToken || '');
+    tokenCache.delete(legacyDbToken);
+  }
+
+  const envToken = getEnvRefreshToken();
+  if (envToken && !filtered.some(a => a.refreshToken === envToken)) {
+    tokenCache.delete(envToken);
   }
 
   return filtered;
@@ -139,28 +183,20 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
   let activeRefreshToken = refreshTokenOverride;
 
   if (!activeRefreshToken) {
-    const raw = await getAppSetting('GOOGLE_ACCOUNTS');
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const valid = parsed.find(
-            (a: any) => a && typeof a.email === 'string' && a.email.includes('@') && typeof a.refreshToken === 'string' && a.refreshToken
-          );
-          if (valid?.refreshToken) {
-            activeRefreshToken = valid.refreshToken;
-          }
-        }
-      } catch {}
+    const hasDb = Boolean(process.env.DATABASE_URL);
+    const raw = await getAppSetting('GOOGLE_ACCOUNTS', { throwOnError: hasDb });
+    const parsed = parseStoredGoogleAccounts(raw);
+    if (parsed.accounts[0]?.refreshToken) {
+      activeRefreshToken = parsed.accounts[0].refreshToken;
+    } else if (!parsed.isManagedInDb) {
+      const dbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN', { throwOnError: hasDb });
+      activeRefreshToken = dbToken || getEnvRefreshToken();
     }
   }
 
-  if (!activeRefreshToken) {
-    const dbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN');
-    activeRefreshToken = dbToken || process.env.GOOGLE_REFRESH_TOKEN || REFRESH_TOKEN;
-  }
-
-  if (!activeRefreshToken || !CLIENT_ID || !CLIENT_SECRET) {
+  const clientId = getGoogleClientId();
+  const clientSecret = getGoogleClientSecret();
+  if (!activeRefreshToken || !clientId || !clientSecret) {
     throw new Error('Missing Google OAuth credentials in environment or database');
   }
 
@@ -174,8 +210,8 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     signal: AbortSignal.timeout(10000),
     body: new URLSearchParams({
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
+      client_id: clientId,
+      client_secret: clientSecret,
       refresh_token: activeRefreshToken,
       grant_type: 'refresh_token',
     }),
@@ -208,8 +244,7 @@ export async function hasGmailSendScope(): Promise<boolean> {
     };
 
     if (accounts.length === 0) {
-      const accessToken = await getFreshAccessToken();
-      return checkToken(accessToken);
+      return false;
     }
 
     const checks = await Promise.allSettled(
@@ -237,8 +272,7 @@ function stripAccountPrefix(id: string): { cleanId: string; inferredAccount?: st
 async function getAccessTokenForAccount(accountEmail?: string): Promise<{ accessToken: string; email: string }> {
   const accounts = await getConnectedGoogleAccounts();
   if (accounts.length === 0) {
-    const token = await getFreshAccessToken();
-    return { accessToken: token, email: accountEmail || 'Primary' };
+    throw new Error('No Google accounts connected');
   }
   const target = accountEmail
     ? accounts.find(a => a.email.toLowerCase() === accountEmail.toLowerCase()) || accounts[0]
@@ -1115,6 +1149,9 @@ export async function sendBriefingEmail(
   openReminders: ReminderTask[] = []
 ): Promise<boolean> {
   const accounts = await getConnectedGoogleAccounts();
+  if (accounts.length === 0) {
+    throw new Error('No Google accounts connected');
+  }
   const normalizedRecipient = recipientEmail.trim().toLowerCase();
   const orderedAccounts = [
     ...accounts.filter(a => a.email.toLowerCase() === normalizedRecipient),
@@ -1138,8 +1175,7 @@ export async function sendBriefingEmail(
     .replace(/\//g, '_')
     .replace(/=+$/, '');
 
-  const candidates: Array<string | undefined> =
-    orderedAccounts.length > 0 ? orderedAccounts.map(a => a.refreshToken) : [undefined];
+  const candidates = orderedAccounts.map(a => a.refreshToken);
 
   let lastError: Error | null = null;
   for (const refreshToken of candidates) {
