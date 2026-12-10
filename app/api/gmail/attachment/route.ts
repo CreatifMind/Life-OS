@@ -12,6 +12,16 @@ const SAFE_INLINE_MIME_TYPES = new Set([
   'application/pdf',
 ]);
 
+function buildContentDisposition(disposition: 'inline' | 'attachment', filename: string): string {
+  const sanitized = filename.replace(/[\x00-\x1f\x7f]/g, '_');
+  const asciiFallback = sanitized.replace(/["\\]|[^\x20-\x7e]/gu, '_');
+  const encodedFilename = encodeURIComponent(sanitized).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedFilename}`;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const messageId = req.nextUrl.searchParams.get('messageId');
@@ -25,7 +35,6 @@ export async function GET(req: NextRequest) {
     }
 
     const buffer = await fetchEmailAttachment(messageId, attachmentId, account);
-    const safeFilename = filename.replace(/["\\\r\n\x00-\x1f\x7f]/g, '_');
 
     const normalizedMime = rawMimeType.split(';')[0].trim().toLowerCase();
     const isSafeInline = SAFE_INLINE_MIME_TYPES.has(normalizedMime);
@@ -36,7 +45,7 @@ export async function GET(req: NextRequest) {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Content-Disposition': `${disposition}; filename="${safeFilename}"`,
+        'Content-Disposition': buildContentDisposition(disposition, filename),
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, max-age=3600',
       },
