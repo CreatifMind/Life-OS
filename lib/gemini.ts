@@ -202,7 +202,11 @@ export async function generateDailyBriefing(
   reminders: ReminderTask[],
   emails: EmailThread[],
   timeZone?: string,
-  options?: { remindersUnavailable?: boolean }
+  options?: {
+    remindersUnavailable?: boolean;
+    calendarUnavailable?: boolean;
+    failedCalendars?: string[];
+  }
 ): Promise<DailyBriefing> {
   const now = new Date();
   const activeTimeZone = resolveSafeTimeZone(timeZone);
@@ -401,7 +405,15 @@ CRITICAL TEMPORAL ACCURACY RULES:
 
 ==================== GROUND TRUTH DATA ====================
 1. CALENDAR SCHEDULE:
-${formattedEvents.length === 0 ? '(No calendar events)' : formattedEvents.join('\n')}
+${
+  options?.calendarUnavailable
+    ? '(Calendar temporarily unavailable due to a sync failure — do not state that the schedule is clear or that there are no meetings)'
+    : `${
+        options?.failedCalendars && options.failedCalendars.length > 0
+          ? `[Partial sync warning: failed to refresh ${options.failedCalendars.join(', ')}; events from those calendars may be missing]\n`
+          : ''
+      }${formattedEvents.length === 0 ? '(No calendar events)' : formattedEvents.join('\n')}`
+}
 
 2. ACTIVE TO-DOS & REMINDERS:
 ${
@@ -505,6 +517,8 @@ Respond strictly in valid JSON matching this schema (BE ULTRA-CONCISE — zero f
       ],
       agendaSummary: upcomingEvents.length > 0
         ? `Upcoming commitments: ${upcomingEvents.map(e => e.title).join(', ')}`
+        : options?.calendarUnavailable
+        ? 'Calendar sync is temporarily unavailable.'
         : 'Your schedule is clear with open focus blocks.',
       emailHighlights: emails.length > 0
         ? `${emails.length} unread thread(s) in inbox.`

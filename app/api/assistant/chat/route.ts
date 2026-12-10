@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import {
-  fetchLiveCalendarEvents,
+  fetchLiveCalendarEventsWithStatus,
   fetchLiveReminders,
   createAppleCalendarEvent,
   updateAppleCalendarEvent,
@@ -96,13 +96,28 @@ export async function POST(req: Request) {
 
     // 1. Fetch live ground truth + persistent user rules in parallel
     const [eventsResult, remindersResult, emailsResult, rulesResult] = await Promise.allSettled([
-      fetchLiveCalendarEvents(14, 60),
+      fetchLiveCalendarEventsWithStatus(14, 60),
       fetchLiveReminders(),
       fetchRecentEmails(10),
       getAssistantRules(),
     ]);
 
-    const events = eventsResult.status === 'fulfilled' ? eventsResult.value : [];
+    const calendarPayload = eventsResult.status === 'fulfilled' ? eventsResult.value : null;
+    const events = calendarPayload ? calendarPayload.events : [];
+    const failedCalendars = calendarPayload ? calendarPayload.failedCalendars : [];
+    const totalCalendars = calendarPayload ? calendarPayload.totalCalendars : 0;
+    const allCalendarsFailed =
+      eventsResult.status === 'rejected' ||
+      (totalCalendars > 0 && failedCalendars.length >= totalCalendars);
+
+    if (eventsResult.status === 'rejected') {
+      console.warn('[Assistant] Calendar sync failed:', eventsResult.reason?.message || eventsResult.reason);
+    } else if (failedCalendars.length > 0) {
+      console.warn(
+        `[Assistant] Calendar sync ${allCalendarsFailed ? 'failed' : 'partially failed'} (${failedCalendars.length}/${totalCalendars}): ${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')}`
+      );
+    }
+
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
     const emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
     const assistantRules = rulesResult.status === 'fulfilled' ? rulesResult.value : [];
@@ -177,18 +192,30 @@ ${assistantRules.length === 0 ? '(None)' : assistantRules.map(r => `- ${r}`).joi
 
 Ground Truth Data (timezone: ${activeTimeZone}):
 === CALENDAR EVENTS ===
-${events.length === 0 ? '(No events)' : events.map(e => {
-  const recTag = e.isRecurring ? ' [RECURRING]' : '';
-  if (e.isAllDay && e.startDate) {
-    const endLabel = e.endDate && e.endDate > e.startDate ? ` – ${formatYmdFriendly(e.endDate)}` : '';
-    return `- [${e.calendarName}]${recTag} "${e.title}" on ${formatYmdFriendly(e.startDate)}${endLabel} (All Day)${e.location ? ` @ ${e.location}` : ''}`;
-  }
-  const s = new Date(e.startTime);
-  const end = new Date(e.endTime || e.startTime);
-  const datePart = s.toLocaleDateString('en-MY', { timeZone: activeTimeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-  const timePart = `${s.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })} – ${end.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })}`;
-  return `- [${e.calendarName}]${recTag} "${e.title}" on ${datePart} (${timePart})${e.location ? ` @ ${e.location}` : ''}`;
-}).join('\n')}
+${
+  allCalendarsFailed
+    ? '(Calendar sync failed — events are temporarily unavailable; do not state that the schedule is empty)'
+    : `${
+        failedCalendars.length > 0
+          ? `[Partial sync warning: failed to load ${failedCalendars.map(f => f.name).join(', ')}; events from those calendars may be missing]\n`
+          : ''
+      }${
+        events.length === 0
+          ? '(No events)'
+          : events.map(e => {
+              const recTag = e.isRecurring ? ' [RECURRING]' : '';
+              if (e.isAllDay && e.startDate) {
+                const endLabel = e.endDate && e.endDate > e.startDate ? ` – ${formatYmdFriendly(e.endDate)}` : '';
+                return `- [${e.calendarName}]${recTag} "${e.title}" on ${formatYmdFriendly(e.startDate)}${endLabel} (All Day)${e.location ? ` @ ${e.location}` : ''}`;
+              }
+              const s = new Date(e.startTime);
+              const end = new Date(e.endTime || e.startTime);
+              const datePart = s.toLocaleDateString('en-MY', { timeZone: activeTimeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+              const timePart = `${s.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })} – ${end.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })}`;
+              return `- [${e.calendarName}]${recTag} "${e.title}" on ${datePart} (${timePart})${e.location ? ` @ ${e.location}` : ''}`;
+            }).join('\n')
+      }`
+}
 
 === APPLE REMINDERS ===
 ${reminders.length === 0 ? '(No reminders)' : reminders.map(r => {
@@ -619,6 +646,7 @@ ${USER_NAME} asks: "${message}"
       createdReminders,
       createdReminder: createdReminders[createdReminders.length - 1] || null,
       mutatedReminders,
+      ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
     });
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });

@@ -428,14 +428,18 @@ export async function fetchLiveCalendarEvents(
   daysFuture = 60,
   allowRediscover = true
 ): Promise<CalendarEvent[]> {
-  const { events, failedCalendars } = await fetchLiveCalendarEventsWithStatus(
+  const { events, failedCalendars, totalCalendars } = await fetchLiveCalendarEventsWithStatus(
     daysPast,
     daysFuture,
     allowRediscover
   );
   if (failedCalendars.length > 0) {
-    throw new Error(
-      `Apple Calendar sync failed (${failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ')})`
+    const failureSummary = failedCalendars.map(f => `${f.name}: ${f.error}`).join('; ');
+    if (totalCalendars === 0 || failedCalendars.length >= totalCalendars) {
+      throw new Error(`Apple Calendar sync failed (${failureSummary})`);
+    }
+    console.warn(
+      `[CalDAV] Partial calendar sync failure (${failedCalendars.length}/${totalCalendars}): ${failureSummary}`
     );
   }
   return events;
