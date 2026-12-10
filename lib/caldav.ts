@@ -68,7 +68,7 @@ let cachedCollections: {
 
 export async function invalidateCollectionsCache(): Promise<void> {
   cachedCollections = null;
-  await saveAppSetting(CALDAV_CACHE_KEY, '').catch(() => {});
+  await saveAppSetting(CALDAV_CACHE_KEY, '', { throwOnError: false }).catch(() => {});
 }
 
 export async function discoverCollections(forceRefresh = false) {
@@ -190,7 +190,7 @@ export async function discoverCollections(forceRefresh = false) {
   const discovered = { calendars, reminderLists, timestamp: Date.now() };
   if (calendars.length > 0) {
     cachedCollections = discovered;
-    void saveAppSetting(CALDAV_CACHE_KEY, JSON.stringify(discovered)).catch(() => {});
+    void saveAppSetting(CALDAV_CACHE_KEY, JSON.stringify(discovered), { throwOnError: false }).catch(() => {});
   }
   return discovered;
 }

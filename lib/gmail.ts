@@ -93,7 +93,7 @@ export async function getConnectedGoogleAccounts(): Promise<ConnectedGmailAccoun
   }
 
   if (shouldPersistCleanup) {
-    await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(accounts));
+    await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(accounts), { throwOnError: false });
   }
 
   return accounts;

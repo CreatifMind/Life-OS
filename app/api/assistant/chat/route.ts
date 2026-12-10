@@ -318,8 +318,12 @@ ${USER_NAME} asks: "${message}"
       if (type === 'SAVE_RULE') {
         const ruleText = String(action.rule || '').trim();
         if (ruleText) {
-          await addAssistantRule(ruleText);
-          actionResults.push({ status: 'success', label: 'Saved assistant rule', detail: ruleText });
+          try {
+            await addAssistantRule(ruleText);
+            actionResults.push({ status: 'success', label: 'Saved assistant rule', detail: ruleText });
+          } catch (err: any) {
+            actionResults.push({ status: 'error', label: 'Failed to save assistant rule', detail: err.message });
+          }
         }
         continue;
       }

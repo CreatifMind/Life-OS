@@ -96,6 +96,16 @@ async function initDb() {
     `);
     console.log('✓ Table "action_proposals" ready.');
 
+    // 4. App Settings table (Synced reminders, pending edits, OAuth tokens, assistant rules, cache)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    console.log('✓ Table "app_settings" ready.');
+
     console.log('\n🎉 Supabase PostgreSQL Schema successfully initialized!');
   } finally {
     client.release();

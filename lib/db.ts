@@ -6,13 +6,13 @@
 import pg from 'pg';
 import { DailyBriefing } from './types';
 
-const connectionString = process.env.DATABASE_URL;
-
 let pool: pg.Pool | null = null;
+let poolConnectionString: string | undefined;
 
 function getPool(): pg.Pool | null {
+  const connectionString = process.env.DATABASE_URL;
   if (!connectionString) return null;
-  if (!pool) {
+  if (!pool || poolConnectionString !== connectionString) {
     pool = new pg.Pool({
       connectionString,
       ssl: { rejectUnauthorized: false },
@@ -20,6 +20,7 @@ function getPool(): pg.Pool | null {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
     });
+    poolConnectionString = connectionString;
   }
   return pool;
 }
@@ -138,9 +139,19 @@ export async function getAppSetting(
   }
 }
 
-export async function saveAppSetting(key: string, value: string): Promise<void> {
+export async function saveAppSetting(
+  key: string,
+  value: string,
+  options?: { throwOnError?: boolean }
+): Promise<void> {
+  const shouldThrow = options?.throwOnError ?? true;
   const p = getPool();
-  if (!p) return;
+  if (!p) {
+    if (shouldThrow) {
+      throw new Error('Database connection is not configured.');
+    }
+    return;
+  }
   try {
     await p.query(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
@@ -149,6 +160,11 @@ export async function saveAppSetting(key: string, value: string): Promise<void> 
     );
   } catch (err: any) {
     console.error(`Could not save setting ${key} to Supabase:`, err.message);
+    if (shouldThrow) {
+      throw new Error(
+        `Failed to save ${key} to database: ${err?.message || 'Unknown database error'}`
+      );
+    }
   }
 }
 
@@ -189,7 +205,7 @@ async function removeMatchingPendingReminders(criteria: {
   exactTitles?: Iterable<string>;
   looseTitleNeedle?: string;
 }): Promise<number> {
-  const pending = await getPendingReminders();
+  const pending = await getPendingReminders({ throwOnError: true });
   if (pending.length === 0) return 0;
 
   const uidSet = new Set<string>();
@@ -249,7 +265,7 @@ export async function updateSyncedReminderStatusDetailed(
   isCompleted: boolean,
   options?: { title?: string; listName?: string }
 ): Promise<ReminderStatusUpdateResult> {
-  const existing = await getSyncedReminders();
+  const existing = await getSyncedReminders({ throwOnError: true });
   let matchedIndices = existing
     .map((r, index) => ({ r, index }))
     .filter(({ r }) => r.uid === uid || r.id === uid)
@@ -328,7 +344,7 @@ export async function updateSyncedReminderStatusDetailed(
           return itemUid.startsWith('lifeos-');
         });
       if (toRequeue.length > 0) {
-        const pending = await getPendingReminders();
+        const pending = await getPendingReminders({ throwOnError: true });
         let changed = false;
         for (const item of toRequeue) {
           const itemUid = String(item.uid || item.id || '');
@@ -376,7 +392,7 @@ export async function updateSyncedReminderStatus(
 export async function completeSyncedReminderByTitle(matchTitle: string): Promise<boolean> {
   const needle = normalizeReminderTitle(matchTitle);
   if (!needle) return false;
-  const existing = await getSyncedReminders();
+  const existing = await getSyncedReminders({ throwOnError: true });
   let matched = false;
   const matchedUids = new Set<string>();
   const matchedTitles = new Set<string>();
@@ -404,13 +420,21 @@ export async function completeSyncedReminderByTitle(matchTitle: string): Promise
   return matched || removedPending > 0;
 }
 
-export async function getPendingReminders(): Promise<any[]> {
-  const raw = await getAppSetting('PENDING_REMINDERS');
+export async function getPendingReminders(options?: { throwOnError?: boolean }): Promise<any[]> {
+  const raw = await getAppSetting('PENDING_REMINDERS', options);
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
+    if (!Array.isArray(parsed)) {
+      throw new Error('Pending reminders data is not an array.');
+    }
+    return parsed;
+  } catch (err: any) {
+    if (options?.throwOnError) {
+      throw new Error(
+        `Failed to parse pending reminders: ${err?.message || 'Invalid JSON'}`
+      );
+    }
     return [];
   }
 }
@@ -429,7 +453,7 @@ export async function addPendingReminder(input: {
   const uid = `lifeos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const matchKey = (input.replaceTitle || cleanTitle).trim().toLowerCase();
 
-  const pending = await getPendingReminders();
+  const pending = await getPendingReminders({ throwOnError: true });
   const existingPending = pending.find(
     p => String(p.title || '').trim().toLowerCase() === matchKey
   );
@@ -457,7 +481,7 @@ export async function addPendingReminder(input: {
   filteredPending.push(newTask);
   await saveAppSetting('PENDING_REMINDERS', JSON.stringify(filteredPending));
 
-  const synced = await getSyncedReminders();
+  const synced = await getSyncedReminders({ throwOnError: true });
   const filteredSynced = synced.filter(
     r => r.isCompleted || String(r.title || '').trim().toLowerCase() !== matchKey
   );
@@ -470,7 +494,7 @@ export async function addPendingReminder(input: {
 export async function clearPendingReminders(uidsToRemove: string[]): Promise<void> {
   if (!uidsToRemove || uidsToRemove.length === 0) return;
   const removeSet = new Set(uidsToRemove);
-  const pending = await getPendingReminders();
+  const pending = await getPendingReminders({ throwOnError: true });
   const remaining = pending.filter(p => !removeSet.has(p.uid) && !removeSet.has(p.id));
   await saveAppSetting('PENDING_REMINDERS', JSON.stringify(remaining));
 }
@@ -479,22 +503,22 @@ const DEFAULT_ASSISTANT_RULES = [
   'All meetings should be scheduled under the Work calendar by default.',
 ];
 
-export async function getAssistantRules(): Promise<string[]> {
-  const raw = await getAppSetting('ASSISTANT_RULES');
-  if (!raw) return DEFAULT_ASSISTANT_RULES;
+export async function getAssistantRules(options?: { throwOnError?: boolean }): Promise<string[]> {
+  const raw = await getAppSetting('ASSISTANT_RULES', options);
+  if (!raw) return [...DEFAULT_ASSISTANT_RULES];
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length > 0) {
       return parsed.filter((r: any) => typeof r === 'string' && r.trim().length > 0);
     }
   } catch {}
-  return DEFAULT_ASSISTANT_RULES;
+  return [...DEFAULT_ASSISTANT_RULES];
 }
 
 export async function addAssistantRule(rule: string): Promise<string[]> {
   const clean = rule.trim();
   if (!clean) return getAssistantRules();
-  const rules = await getAssistantRules();
+  const rules = await getAssistantRules({ throwOnError: true });
   if (!rules.some(r => r.toLowerCase() === clean.toLowerCase())) {
     rules.push(clean);
     await saveAppSetting('ASSISTANT_RULES', JSON.stringify(rules));
