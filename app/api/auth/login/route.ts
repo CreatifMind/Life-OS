@@ -1,10 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { COOKIE_NAME, createSessionToken } from '@/lib/auth';
+import { COOKIE_NAME, createSessionToken, timingSafeStringEqual } from '@/lib/auth';
 
 export async function POST(req: NextRequest) {
   try {
     const expectedPassword = process.env.DASHBOARD_PASSWORD;
-    if (!expectedPassword) {
+    if (!expectedPassword?.trim()) {
+      if (process.env.NODE_ENV === 'production') {
+        console.error('[auth] DASHBOARD_PASSWORD is not set in production; rejecting login.');
+        return NextResponse.json(
+          { success: false, error: 'Authentication is not configured' },
+          { status: 503 }
+        );
+      }
       return NextResponse.json({ success: true });
     }
 
@@ -12,7 +19,7 @@ export async function POST(req: NextRequest) {
     const password = typeof body?.password === 'string' ? body.password : '';
     const rememberMe = body?.rememberMe !== false;
 
-    if (password !== expectedPassword) {
+    if (!(await timingSafeStringEqual(password, expectedPassword))) {
       return NextResponse.json(
         { success: false, error: 'Incorrect passcode' },
         { status: 401 }

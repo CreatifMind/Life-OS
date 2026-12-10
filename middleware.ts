@@ -16,11 +16,6 @@ const PUBLIC_PATHS = [
 ];
 
 export async function middleware(req: NextRequest) {
-  const password = process.env.DASHBOARD_PASSWORD;
-  if (!password) {
-    return NextResponse.next();
-  }
-
   const { pathname } = req.nextUrl;
 
   if (
@@ -28,6 +23,24 @@ export async function middleware(req: NextRequest) {
     pathname.startsWith('/favicon') ||
     PUBLIC_PATHS.some(p => pathname === p || pathname.startsWith(`${p}/`))
   ) {
+    return NextResponse.next();
+  }
+
+  const password = process.env.DASHBOARD_PASSWORD;
+  if (!password?.trim()) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[auth] DASHBOARD_PASSWORD is not set in production; blocking request.');
+      if (pathname.startsWith('/api/')) {
+        return NextResponse.json(
+          { success: false, error: 'Authentication is not configured' },
+          { status: 503 }
+        );
+      }
+      return new NextResponse('Service Unavailable: Authentication is not configured', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
     return NextResponse.next();
   }
 
