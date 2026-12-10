@@ -31,7 +31,13 @@ async function davRequest(url: string, method: string, headers: Record<string, s
   });
 
   const text = await res.text();
-  return { status: res.status, url: res.url, headers: res.headers, text };
+  return {
+    status: res.status,
+    ok: res.status >= 200 && res.status < 300,
+    url: res.url,
+    headers: res.headers,
+    text,
+  };
 }
 
 function extractInnerHref(xml: string, containerTag: string): string | null {
@@ -105,7 +111,7 @@ export async function discoverCollections(forceRefresh = false) {
     'Content-Type': 'application/xml; charset=utf-8',
   }, principalBody);
 
-  if (pRes.status >= 400) {
+  if (!pRes.ok) {
     throw new Error(`iCloud authentication failed (HTTP ${pRes.status}). Verify APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD.`);
   }
 
@@ -127,7 +133,7 @@ export async function discoverCollections(forceRefresh = false) {
     'Content-Type': 'application/xml; charset=utf-8',
   }, homeBody);
 
-  if (hRes.status >= 400) {
+  if (!hRes.ok) {
     throw new Error(`iCloud calendar home discovery failed (HTTP ${hRes.status}).`);
   }
 
@@ -150,7 +156,7 @@ export async function discoverCollections(forceRefresh = false) {
     'Content-Type': 'application/xml; charset=utf-8',
   }, collectionsBody);
 
-  if (colRes.status >= 400) {
+  if (!colRes.ok) {
     throw new Error(`iCloud calendar collection discovery failed (HTTP ${colRes.status}).`);
   }
 
@@ -335,7 +341,7 @@ export async function fetchLiveCalendarEventsWithStatus(
         sawStaleUrl = true;
       }
 
-      if (res.status >= 400) {
+      if (!res.ok) {
         const err = new Error(`CalDAV REPORT failed (HTTP ${res.status})`) as Error & { status?: number };
         err.status = res.status;
         throw err;
@@ -396,7 +402,10 @@ export async function fetchLiveCalendarEventsWithStatus(
 
   if (sawStaleUrl && allowRediscover) {
     await invalidateCollectionsCache();
-    await discoverCollections(true);
+    const refreshed = await discoverCollections(true);
+    if (refreshed.calendars.length === 0) {
+      throw new Error('No Apple Calendars discovered from iCloud CalDAV.');
+    }
     return fetchLiveCalendarEventsWithStatus(daysPast, daysFuture, false);
   }
 
@@ -592,7 +601,7 @@ export async function createAppleCalendarEvent(input: {
     );
   }
 
-  if (putRes.status >= 400) {
+  if (!putRes.ok) {
     throw new Error(`Apple Calendar rejected event (HTTP ${putRes.status})`);
   }
 
@@ -656,6 +665,9 @@ async function findMatchingCalendarResources(
   allowRediscover = true
 ): Promise<MatchedResource[]> {
   const { calendars } = await discoverCollections();
+  if (calendars.length === 0) {
+    throw new Error('No Apple Calendars discovered from iCloud CalDAV.');
+  }
   const baseUid = (opts.uid || '').split('::')[0].trim();
   const needle = (opts.title || '').trim().toLowerCase();
   const normalizedTargetDate = normalizeTargetDate(opts.targetDate);
@@ -687,7 +699,8 @@ async function findMatchingCalendarResources(
   </c:filter>
 </c:calendar-query>`;
 
-  const writable = calendars.filter(isWritableCalendar);
+  const writableCalendars = calendars.filter(isWritableCalendar);
+  const writable = writableCalendars.length > 0 ? writableCalendars : calendars;
   let sawStaleUrl = false;
   const perCal = await Promise.allSettled(
     writable.map(async cal => {
@@ -700,7 +713,7 @@ async function findMatchingCalendarResources(
         sawStaleUrl = true;
       }
 
-      if (res.status >= 400) {
+      if (!res.ok) {
         const err = new Error(`CalDAV REPORT failed (HTTP ${res.status})`) as Error & { status?: number };
         err.status = res.status;
         throw err;
@@ -774,7 +787,10 @@ async function findMatchingCalendarResources(
 
   if (sawStaleUrl && allowRediscover) {
     await invalidateCollectionsCache();
-    await discoverCollections(true);
+    const refreshed = await discoverCollections(true);
+    if (refreshed.calendars.length === 0) {
+      throw new Error('No Apple Calendars discovered from iCloud CalDAV.');
+    }
     return findMatchingCalendarResources(opts, false);
   }
 
@@ -803,6 +819,50 @@ async function findMatchingCalendarResources(
   return all;
 }
 
+async function deleteCalendarResource(
+  target: MatchedResource,
+  excludeUid?: string
+): Promise<boolean> {
+  const delRes = await davRequest(target.itemUrl, 'DELETE');
+  if (delRes.ok) {
+    return true;
+  }
+
+  if (delRes.status === 401 || delRes.status === 404 || delRes.status === 410) {
+    await invalidateCollectionsCache();
+    const refreshed = await discoverCollections(true);
+    if (refreshed.calendars.length === 0) {
+      throw new Error('No Apple Calendars discovered from iCloud CalDAV.');
+    }
+
+    const refreshedMatches = (
+      target.uid
+        ? await findMatchingCalendarResources({ uid: target.uid, targetDate: target.startDate }, false)
+        : await findMatchingCalendarResources({ title: target.summary, targetDate: target.startDate }, false)
+    ).filter(m => !excludeUid || m.uid !== excludeUid);
+
+    if (refreshedMatches.length === 0) {
+      if (delRes.status === 401) {
+        throw new Error(`Apple Calendar failed to delete event (HTTP ${delRes.status})`);
+      }
+      return false;
+    }
+
+    if (refreshedMatches.length > 1) {
+      throw new Error(`Multiple matching events (${refreshedMatches.length}) found while retrying delete.`);
+    }
+
+    const retryDelRes = await davRequest(refreshedMatches[0].itemUrl, 'DELETE');
+    if (retryDelRes.ok) {
+      return true;
+    }
+
+    throw new Error(`Apple Calendar failed to delete event (HTTP ${retryDelRes.status})`);
+  }
+
+  throw new Error(`Apple Calendar failed to delete event (HTTP ${delRes.status})`);
+}
+
 export async function deleteAppleCalendarEventByTitle(
   matchTitle: string,
   daysPast = 30,
@@ -820,8 +880,8 @@ export async function deleteAppleCalendarEventByTitle(
     return { deletedCount: 0, skippedRecurring: true };
   }
 
-  const delRes = await davRequest(target.itemUrl, 'DELETE');
-  if (delRes.status < 400) {
+  const deleted = await deleteCalendarResource(target);
+  if (deleted) {
     return { deletedCount: 1, deletedCalendar: target.calendarName };
   }
 
@@ -851,8 +911,8 @@ export async function deleteAppleCalendarEventByUid(
     return { deletedCount: 0, skippedRecurring: true };
   }
 
-  const delRes = await davRequest(target.itemUrl, 'DELETE');
-  if (delRes.status < 400) {
+  const deleted = await deleteCalendarResource(target);
+  if (deleted) {
     return { deletedCount: 1, deletedCalendar: target.calendarName };
   }
 
@@ -914,9 +974,7 @@ export async function updateAppleCalendarEvent(input: {
     calendarName: targetCalName,
   });
 
-  let deletedOld = 0;
-  const delRes = await davRequest(original.itemUrl, 'DELETE');
-  if (delRes.status < 400) deletedOld = 1;
+  const deletedOld = (await deleteCalendarResource(original, event.id)) ? 1 : 0;
 
   return { event, deletedOld };
 }

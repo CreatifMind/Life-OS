@@ -253,31 +253,50 @@ export function mergeRemindersOnSync(
 
 /**
  * Builds the POST payload for /api/briefing/generate while avoiding sending an empty
- * reminders list when reminders sync failed.
+ * events or reminders list when the corresponding sync failed.
  */
 export function buildBriefingPayload(
   data: { events: CalendarEvent[]; reminders: ReminderTask[]; emails: EmailThread[] },
   timeZone: string,
-  remindersHealth?: SyncHealthStatus['appleReminders']
+  remindersHealth?: SyncHealthStatus['appleReminders'],
+  calendarHealth?: SyncHealthStatus['appleCalendar']
 ): {
   timeZone: string;
-  events: CalendarEvent[];
+  events?: CalendarEvent[];
   reminders?: ReminderTask[];
   emails: EmailThread[];
   remindersSyncFailed?: boolean;
+  calendarSyncFailed?: boolean;
+  failedCalendars?: Array<{ name: string; error: string; status?: number }>;
 } {
   const remindersFailed = remindersHealth?.status === 'ERROR';
+  const calendarFailed = calendarHealth?.status === 'ERROR';
+  const failedCalendars =
+    calendarFailed && calendarHealth?.failedCalendars && calendarHealth.failedCalendars.length > 0
+      ? calendarHealth.failedCalendars
+      : undefined;
+
   const payload: {
     timeZone: string;
-    events: CalendarEvent[];
+    events?: CalendarEvent[];
     reminders?: ReminderTask[];
     emails: EmailThread[];
     remindersSyncFailed?: boolean;
+    calendarSyncFailed?: boolean;
+    failedCalendars?: Array<{ name: string; error: string; status?: number }>;
   } = {
     timeZone,
-    events: data.events,
     emails: data.emails,
   };
+
+  if (!calendarFailed || calendarHealth?.partial || data.events.length > 0) {
+    payload.events = data.events;
+  } else {
+    payload.calendarSyncFailed = true;
+  }
+  if (failedCalendars) {
+    payload.failedCalendars = failedCalendars;
+  }
 
   if (!remindersFailed || data.reminders.length > 0) {
     payload.reminders = data.reminders;
