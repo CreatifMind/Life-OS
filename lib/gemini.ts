@@ -484,37 +484,40 @@ Respond strictly in valid JSON matching this schema (BE ULTRA-CONCISE — zero f
   } catch (err: any) {
     console.warn('Gemini briefing generation fallback:', err.message);
     const upcomingEvents = activeEvents.filter(e => new Date(e.startTime).getTime() > now.getTime());
+    const openReminders = cleanReminders.filter(r => !r.isCompleted);
+    const fallbackPriorities = [
+      ...(upcomingEvents.length > 0
+        ? [{
+            title: upcomingEvents[0].title,
+            reason: `Upcoming event in ${upcomingEvents[0].calendarName}`,
+            source: 'CALENDAR' as const,
+          }]
+        : []),
+      ...(openReminders.length > 0
+        ? [{
+            title: openReminders[0].title,
+            reason: 'Active task in Apple Reminders',
+            source: 'REMINDER' as const,
+          }]
+        : []),
+      ...(emails.length > 0
+        ? [{
+            title: emails[0].subject,
+            reason: `Unread email from ${emails[0].senderName}`,
+            source: 'GMAIL' as const,
+          }]
+        : []),
+    ].map((priority, idx) => ({
+      rank: idx + 1,
+      ...priority,
+    }));
+
     return {
       id: `briefing-${Date.now()}`,
       briefingDate: todayStr,
       generatedAt: now.toISOString(),
       headline: `Good day, ${USER_NAME}. You have ${upcomingEvents.length > 0 ? upcomingEvents[0].title : 'open focus time'} ahead and ${activeEvents.length} active commitment(s).`,
-      topPriorities: [
-        ...(upcomingEvents.length > 0
-          ? [{
-              rank: 1,
-              title: upcomingEvents[0].title,
-              reason: `Upcoming event in ${upcomingEvents[0].calendarName}`,
-              source: 'CALENDAR' as const,
-            }]
-          : []),
-        ...(cleanReminders.length > 0
-          ? [{
-              rank: upcomingEvents.length > 0 ? 2 : 1,
-              title: cleanReminders[0].title,
-              reason: 'Active task in Apple Reminders',
-              source: 'REMINDER' as const,
-            }]
-          : []),
-        ...(emails.length > 0
-          ? [{
-              rank: upcomingEvents.length > 0 ? (cleanReminders.length > 0 ? 3 : 2) : 1,
-              title: emails[0].subject,
-              reason: `Unread email from ${emails[0].senderName}`,
-              source: 'GMAIL' as const,
-            }]
-          : []),
-      ],
+      topPriorities: fallbackPriorities,
       agendaSummary: upcomingEvents.length > 0
         ? `Upcoming commitments: ${upcomingEvents.map(e => e.title).join(', ')}`
         : options?.calendarUnavailable
