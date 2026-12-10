@@ -3,33 +3,68 @@ import { fetchLiveCalendarEvents, fetchLiveReminders } from '@/lib/caldav';
 import { fetchRecentEmails } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, getLatestBriefingFromDb } from '@/lib/db';
+import { CalendarEvent, EmailThread, ReminderTask } from '@/lib/types';
 
 export const maxDuration = 30;
 
 async function generateAndPersistBriefing(body?: any) {
   const timeZone = typeof body?.timeZone === 'string' ? body.timeZone : undefined;
-  const hasClientPayload =
-    Array.isArray(body?.events) &&
-    Array.isArray(body?.reminders) &&
-    Array.isArray(body?.emails);
+  const hasClientEvents = Array.isArray(body?.events);
+  const hasClientReminders = Array.isArray(body?.reminders);
+  const hasClientEmails = Array.isArray(body?.emails);
+  const clientRemindersSyncFailed = Boolean(body?.remindersSyncFailed);
 
-  let events = body?.events;
-  let reminders = body?.reminders;
-  let emails = body?.emails;
+  let events: CalendarEvent[] = hasClientEvents ? body.events : [];
+  let reminders: ReminderTask[] = hasClientReminders ? body.reminders : [];
+  let emails: EmailThread[] = hasClientEmails ? body.emails : [];
+  let remindersUnavailable = clientRemindersSyncFailed && !hasClientReminders;
 
-  if (!hasClientPayload) {
-    const [eventsResult, remindersResult, emailsResult] = await Promise.allSettled([
-      fetchLiveCalendarEvents(14, 60),
-      fetchLiveReminders(),
-      fetchRecentEmails(10),
-    ]);
+  const fetches: Array<Promise<void>> = [];
 
-    events = eventsResult.status === 'fulfilled' ? eventsResult.value : [];
-    reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
-    emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
+  if (!hasClientEvents) {
+    fetches.push(
+      fetchLiveCalendarEvents(14, 60)
+        .then(val => {
+          events = val;
+        })
+        .catch(() => {
+          events = [];
+        })
+    );
   }
 
-  const briefing = await generateDailyBriefing(events, reminders, emails, timeZone);
+  if (!hasClientReminders && !clientRemindersSyncFailed) {
+    fetches.push(
+      fetchLiveReminders()
+        .then(val => {
+          reminders = val;
+        })
+        .catch(() => {
+          reminders = [];
+          remindersUnavailable = true;
+        })
+    );
+  }
+
+  if (!hasClientEmails) {
+    fetches.push(
+      fetchRecentEmails(10)
+        .then(val => {
+          emails = val;
+        })
+        .catch(() => {
+          emails = [];
+        })
+    );
+  }
+
+  if (fetches.length > 0) {
+    await Promise.all(fetches);
+  }
+
+  const briefing = await generateDailyBriefing(events, reminders, emails, timeZone, {
+    remindersUnavailable,
+  });
   await saveBriefingToDb(briefing);
 
   return NextResponse.json({

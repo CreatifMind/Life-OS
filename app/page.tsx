@@ -13,7 +13,14 @@ import { NewEventModal } from '@/components/NewEventModal';
 import { EventDetailModal } from '@/components/EventDetailModal';
 import { LifeAssistantDrawer } from '@/components/LifeAssistantDrawer';
 import { CalendarEvent, ReminderTask, EmailThread, DailyBriefing, SyncHealthStatus } from '@/lib/types';
-import { getClientTimeZoneInfo, getUpcomingEventIds, mergeCalendarEventsOnSync, safeFetchJson } from '@/lib/client';
+import {
+  buildBriefingPayload,
+  getClientTimeZoneInfo,
+  getUpcomingEventIds,
+  mergeCalendarEventsOnSync,
+  mergeRemindersOnSync,
+  safeFetchJson,
+} from '@/lib/client';
 
 type MobileTab = 'briefing' | 'schedule' | 'tasks' | 'mail';
 
@@ -48,6 +55,10 @@ export default function DashboardPage() {
   useEffect(() => {
     latestDataRef.current = { events, reminders, emails };
   }, [events, reminders, emails]);
+  const latestHealthRef = useRef(health);
+  useEffect(() => {
+    latestHealthRef.current = health;
+  }, [health]);
 
   // 1. Initial Load & Synchronization
   const handleSyncData = useCallback(async () => {
@@ -62,8 +73,13 @@ export default function DashboardPage() {
           json.data.events || [],
           json.data.health?.appleCalendar
         );
+        const nextReminders = mergeRemindersOnSync(
+          latestDataRef.current.reminders,
+          json.data.reminders || [],
+          json.data.health?.appleReminders
+        );
         setEvents(nextEvents);
-        setReminders(json.data.reminders || []);
+        setReminders(nextReminders);
         setEmails(json.data.emails || []);
         setHealth(json.data.health);
         const nowIso = json.data.health?.lastSync || new Date().toISOString();
@@ -93,15 +109,21 @@ export default function DashboardPage() {
           : null
       );
 
+      const requestBody = payload
+        ? buildBriefingPayload(payload, timeZone, latestHealthRef.current?.appleReminders)
+        : {
+            timeZone,
+            ...(latestHealthRef.current?.appleReminders?.status === 'ERROR'
+              ? { remindersSyncFailed: true }
+              : {}),
+          };
+
       const json = await safeFetchJson('/api/briefing/generate', {
         method: force ? 'POST' : 'GET',
         ...(force
           ? {
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                timeZone,
-                ...(payload || {}),
-              }),
+              body: JSON.stringify(requestBody),
             }
           : {}),
       });
@@ -128,7 +150,11 @@ export default function DashboardPage() {
         json.data?.events || [],
         json.data?.health?.appleCalendar
       );
-      const nextReminders = json.data?.reminders || [];
+      const nextReminders = mergeRemindersOnSync(
+        latestDataRef.current.reminders,
+        json.data?.reminders || [],
+        json.data?.health?.appleReminders
+      );
       const nextEmails = json.data?.emails || [];
 
       if (json.data) {
@@ -141,15 +167,15 @@ export default function DashboardPage() {
       }
 
       const { timeZone } = getClientTimeZoneInfo();
+      const briefingPayload = buildBriefingPayload(
+        { events: nextEvents, reminders: nextReminders, emails: nextEmails },
+        timeZone,
+        json.data?.health?.appleReminders
+      );
       const briefingJson = await safeFetchJson('/api/briefing/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          events: nextEvents,
-          reminders: nextReminders,
-          emails: nextEmails,
-          timeZone,
-        }),
+        body: JSON.stringify(briefingPayload),
       });
       if (briefingJson.briefing) {
         setBriefing(briefingJson.briefing);
@@ -606,6 +632,7 @@ export default function DashboardPage() {
                 setModalNotes('');
                 setIsModalOpen(true);
               }}
+              health={health?.appleReminders}
             />
           </div>
 

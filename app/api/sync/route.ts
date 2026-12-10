@@ -51,7 +51,10 @@ export async function GET() {
       },
       appleReminders: {
         status: remindersResult.status === 'fulfilled' ? 'OK' : 'ERROR',
-        message: remindersResult.status === 'rejected' ? remindersResult.reason?.message : undefined,
+        message:
+          remindersResult.status === 'rejected'
+            ? remindersResult.reason?.message || 'Failed to sync reminders.'
+            : undefined,
       },
       gmail: {
         status: allGmailAccountsFailed ? 'ERROR' : 'OK',

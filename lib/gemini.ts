@@ -201,7 +201,8 @@ export async function generateDailyBriefing(
   events: CalendarEvent[],
   reminders: ReminderTask[],
   emails: EmailThread[],
-  timeZone?: string
+  timeZone?: string,
+  options?: { remindersUnavailable?: boolean }
 ): Promise<DailyBriefing> {
   const now = new Date();
   const activeTimeZone = resolveSafeTimeZone(timeZone);
@@ -403,7 +404,13 @@ CRITICAL TEMPORAL ACCURACY RULES:
 ${formattedEvents.length === 0 ? '(No calendar events)' : formattedEvents.join('\n')}
 
 2. ACTIVE TO-DOS & REMINDERS:
-${formattedReminders.length === 0 ? '(No open reminders)' : formattedReminders.join('\n')}
+${
+  options?.remindersUnavailable
+    ? '(Reminders temporarily unavailable due to a sync failure — do not state that there are no pending reminders or that all tasks are completed)'
+    : formattedReminders.length === 0
+    ? '(No open reminders)'
+    : formattedReminders.join('\n')
+}
 
 3. PRIORITY EMAILS:
 ${emails.length === 0 ? '(No unread priority emails)' : emails.map(m => `- From: "${m.senderName}" <${m.senderEmail}> | Subject: "${m.subject}" | Snippet: "${m.snippet}"`).join('\n')}

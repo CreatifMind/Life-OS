@@ -442,12 +442,7 @@ export async function fetchLiveCalendarEvents(
 }
 
 export async function fetchLiveReminders(): Promise<ReminderTask[]> {
-  try {
-    return await getSyncedReminders();
-  } catch (err) {
-    console.warn('Could not load synced reminders from db:', err);
-    return [];
-  }
+  return await getSyncedReminders({ throwOnError: true });
 }
 
 export async function markAppleReminderComplete(taskUid: string, isCompleted: boolean = true, _title?: string): Promise<void> {

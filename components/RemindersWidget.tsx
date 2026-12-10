@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { CheckSquare, CheckCircle2, Circle, Plus, Loader2, ChevronDown, ChevronRight } from 'lucide-react';
-import { ReminderTask } from '@/lib/types';
+import { CheckSquare, CheckCircle2, Circle, Plus, Loader2, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
+import { ReminderTask, SyncHealthStatus } from '@/lib/types';
 
 type TaskFilter = 'all' | 'overdue' | 'today' | 'next7';
 
@@ -13,6 +13,7 @@ interface RemindersWidgetProps {
   onOpenNewTaskModal: () => void;
   onQuickAddTask?: (title: string) => Promise<void>;
   onSelectTask?: (task: ReminderTask) => void;
+  health?: SyncHealthStatus['appleReminders'];
 }
 
 export function RemindersWidget({
@@ -22,6 +23,7 @@ export function RemindersWidget({
   onOpenNewTaskModal,
   onQuickAddTask,
   onSelectTask,
+  health,
 }: RemindersWidgetProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<TaskFilter>('all');
@@ -29,6 +31,7 @@ export function RemindersWidget({
   const [isAdding, setIsAdding] = useState(false);
   const [quickAddError, setQuickAddError] = useState<string | null>(null);
   const [showCompleted, setShowCompleted] = useState(false);
+  const isError = health?.status === 'ERROR';
 
   const handleToggle = async (uid: string, currentStatus: boolean) => {
     try {
@@ -199,23 +202,59 @@ export function RemindersWidget({
         </div>
       )}
 
+      {/* Sync Error Banner (when showing previously loaded tasks) */}
+      {isError && reminders.length > 0 && (
+        <div
+          role="alert"
+          className="mb-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-start gap-2"
+          title={health?.message}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="min-w-0 text-[11px] text-amber-300 leading-snug">
+            <p className="font-medium">
+              Reminders sync failed — showing last synced tasks.
+            </p>
+            {health?.message && (
+              <p className="text-amber-200/75 truncate mt-0.5">{health.message}</p>
+            )}
+          </div>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="space-y-3 py-4 animate-pulse">
           <div className="h-10 bg-zinc-950/60 rounded-lg" />
           <div className="h-10 bg-zinc-950/60 rounded-lg" />
         </div>
       ) : filteredOpen.length === 0 && completedReminders.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
-          <div className="w-10 h-10 rounded-full bg-zinc-800/50 flex items-center justify-center text-zinc-500 mb-2.5">
-            <CheckCircle2 className="w-5 h-5" />
+        isError && reminders.length === 0 ? (
+          <div
+            role="alert"
+            className="flex-1 flex flex-col items-center justify-center py-8 px-3 text-center"
+          >
+            <div className="w-10 h-10 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-2.5">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <p className="text-xs font-medium text-white">
+              Reminders sync failed
+            </p>
+            <p className="text-[11px] text-zinc-400 max-w-[240px] mt-1 leading-relaxed">
+              {health?.message || 'Unable to load reminders. Try syncing again.'}
+            </p>
           </div>
-          <p className="text-xs font-medium text-zinc-300">
-            {filter === 'all' ? 'All tasks completed' : `Nothing in ${filter === 'next7' ? 'next 7 days' : filter}`}
-          </p>
-          <p className="text-[11px] text-zinc-500 mt-0.5">
-            {filter === 'all' ? 'Nothing pending in your reminders' : 'Switch to All to see other tasks'}
-          </p>
-        </div>
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
+            <div className="w-10 h-10 rounded-full bg-zinc-800/50 flex items-center justify-center text-zinc-500 mb-2.5">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+            <p className="text-xs font-medium text-zinc-300">
+              {filter === 'all' ? 'All tasks completed' : `Nothing in ${filter === 'next7' ? 'next 7 days' : filter}`}
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {filter === 'all' ? 'Nothing pending in your reminders' : 'Switch to All to see other tasks'}
+            </p>
+          </div>
+        )
       ) : (
         <div className="flex-1 overflow-y-auto overflow-x-hidden touch-pan-y overscroll-x-none max-h-[380px] pr-1">
           {filteredOpen.length === 0 ? (
