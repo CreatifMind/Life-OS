@@ -7,6 +7,128 @@ import {
 
 export const maxDuration = 30;
 
+const ISO_OFFSET_PATTERN = /^(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
+function getFallbackTimezoneOffset(): string {
+  const configured = process.env.TIMEZONE_OFFSET?.trim();
+  if (configured && ISO_OFFSET_PATTERN.test(configured)) {
+    return configured;
+  }
+  return '+08:00';
+}
+
+function isValidYmd(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function parseDateInput(value: unknown): Date | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = new Date(trimmed);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+type ValidatedEventDates =
+  | {
+      ok: true;
+      startTime: string;
+      endTime: string;
+      startDate?: string;
+      endDate?: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+function parseAndValidateEventDates(input: {
+  startTime?: unknown;
+  endTime?: unknown;
+  startDate?: unknown;
+  endDate?: unknown;
+}): ValidatedEventDates {
+  const hasStartTime = input.startTime !== undefined && input.startTime !== null && String(input.startTime).trim() !== '';
+  const hasEndTime = input.endTime !== undefined && input.endTime !== null && String(input.endTime).trim() !== '';
+  const hasStartDate = input.startDate !== undefined && input.startDate !== null && String(input.startDate).trim() !== '';
+  const hasEndDate = input.endDate !== undefined && input.endDate !== null && String(input.endDate).trim() !== '';
+
+  let normalizedStartDate: string | undefined;
+  if (hasStartDate) {
+    if (typeof input.startDate !== 'string' || !isValidYmd(input.startDate.trim())) {
+      return { ok: false, error: 'Invalid startDate; expected a valid YYYY-MM-DD date' };
+    }
+    normalizedStartDate = input.startDate.trim();
+  }
+
+  let normalizedEndDate: string | undefined;
+  if (hasEndDate) {
+    if (typeof input.endDate !== 'string' || !isValidYmd(input.endDate.trim())) {
+      return { ok: false, error: 'Invalid endDate; expected a valid YYYY-MM-DD date' };
+    }
+    normalizedEndDate = input.endDate.trim();
+  }
+
+  if (normalizedStartDate && normalizedEndDate && normalizedEndDate < normalizedStartDate) {
+    return { ok: false, error: 'endDate cannot be before startDate' };
+  }
+
+  let startDateObj: Date | null;
+  if (hasStartTime) {
+    startDateObj = parseDateInput(input.startTime);
+    if (!startDateObj) {
+      return { ok: false, error: 'Invalid startTime' };
+    }
+  } else if (normalizedStartDate) {
+    const offset = getFallbackTimezoneOffset();
+    startDateObj = new Date(`${normalizedStartDate}T00:00:00${offset}`);
+    if (Number.isNaN(startDateObj.getTime())) {
+      return { ok: false, error: 'Invalid startDate' };
+    }
+  } else {
+    return { ok: false, error: 'Start time or start date is required' };
+  }
+
+  let endDateObj: Date | null;
+  if (hasEndTime) {
+    endDateObj = parseDateInput(input.endTime);
+    if (!endDateObj) {
+      return { ok: false, error: 'Invalid endTime' };
+    }
+  } else {
+    endDateObj = new Date(startDateObj.getTime() + 60 * 60 * 1000);
+    if (Number.isNaN(endDateObj.getTime())) {
+      return { ok: false, error: 'Invalid endTime' };
+    }
+  }
+
+  if (endDateObj.getTime() < startDateObj.getTime()) {
+    return { ok: false, error: 'End time cannot be before start time' };
+  }
+
+  return {
+    ok: true,
+    startTime: startDateObj.toISOString(),
+    endTime: endDateObj.toISOString(),
+    startDate: normalizedStartDate,
+    endDate: normalizedEndDate,
+  };
+}
+
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -19,17 +141,17 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: false, error: 'Start time or start date is required' }, { status: 400 });
     }
 
-    const startDateObj = startTime ? new Date(startTime) : new Date(`${startDate}T00:00:00+08:00`);
-    const endDateObj = endTime
-      ? new Date(endTime)
-      : new Date(startDateObj.getTime() + 60 * 60 * 1000);
+    const validatedDates = parseAndValidateEventDates({ startTime, endTime, startDate, endDate });
+    if (!validatedDates.ok) {
+      return NextResponse.json({ success: false, error: validatedDates.error }, { status: 400 });
+    }
 
     const event = await createAppleCalendarEvent({
       title: String(title),
-      startTime: startDateObj.toISOString(),
-      endTime: endDateObj.toISOString(),
-      startDate: startDate ? String(startDate) : undefined,
-      endDate: endDate ? String(endDate) : undefined,
+      startTime: validatedDates.startTime,
+      endTime: validatedDates.endTime,
+      startDate: validatedDates.startDate,
+      endDate: validatedDates.endDate,
       isAllDay: Boolean(isAllDay),
       location: location ? String(location) : undefined,
       description: description ? String(description) : undefined,
@@ -74,20 +196,20 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ success: false, error: 'Title and start date/time are required' }, { status: 400 });
     }
 
-    const startDateObj = startTime ? new Date(startTime) : new Date(`${startDate}T00:00:00+08:00`);
-    const endDateObj = endTime
-      ? new Date(endTime)
-      : new Date(startDateObj.getTime() + 60 * 60 * 1000);
+    const validatedDates = parseAndValidateEventDates({ startTime, endTime, startDate, endDate });
+    if (!validatedDates.ok) {
+      return NextResponse.json({ success: false, error: validatedDates.error }, { status: 400 });
+    }
 
     const { event, deletedOld } = await updateAppleCalendarEvent({
       uid: id ? String(id) : undefined,
       oldTitle: oldTitle ? String(oldTitle) : undefined,
       oldDate: oldDate ? String(oldDate) : undefined,
       title: String(title),
-      startTime: startDateObj.toISOString(),
-      endTime: endDateObj.toISOString(),
-      startDate: startDate ? String(startDate) : undefined,
-      endDate: endDate ? String(endDate) : undefined,
+      startTime: validatedDates.startTime,
+      endTime: validatedDates.endTime,
+      startDate: validatedDates.startDate,
+      endDate: validatedDates.endDate,
       isAllDay: Boolean(isAllDay),
       location: location ? String(location) : undefined,
       description: description ? String(description) : undefined,
