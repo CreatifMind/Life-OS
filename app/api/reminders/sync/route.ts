@@ -44,8 +44,12 @@ function isClaimFlag(value: string | null): boolean {
   return value === '1' || value === 'true';
 }
 
+function normalizeReminderTitle(value: unknown): string {
+  return String(value || '').trim().toLowerCase();
+}
+
 async function claimPendingRemindersResponse(format: string | null): Promise<NextResponse> {
-  const pending = await getPendingReminders();
+  const pending = await getPendingReminders({ throwOnError: true });
   if (pending.length > 0) {
     await clearPendingReminders(pending.map(p => p.uid || p.id).filter(Boolean));
   }
@@ -212,7 +216,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Sanitize and normalize items into ReminderTask structure
-    const sanitized: ReminderTask[] = rawItems
+    let sanitized: ReminderTask[] = rawItems
       .filter(item => {
         if (!item) return false;
         const title = typeof item === 'string'
@@ -273,19 +277,44 @@ export async function POST(req: NextRequest) {
       await clearPendingReminders(createdPendingUids);
     }
 
-    // Preserve any still-pending Life OS reminders not yet pushed to Apple Reminders
-    const remainingPending = await getPendingReminders();
-    const seenTitles = new Set(sanitized.map(r => r.title.toLowerCase().trim()));
+    // Preserve any still-pending Life OS reminders/edits not yet pushed to Apple Reminders
+    const remainingPending = await getPendingReminders({ throwOnError: true });
     for (const p of remainingPending) {
-      const key = String(p.title || '').toLowerCase().trim();
-      if (key && !seenTitles.has(key)) {
-        sanitized.unshift(p);
-        seenTitles.add(key);
+      const titleKey = normalizeReminderTitle(p?.title);
+      if (!titleKey) continue;
+
+      const replaceKey = normalizeReminderTitle(p?.replaceTitle);
+      const matchKeys = new Set<string>([titleKey]);
+      if (replaceKey) matchKeys.add(replaceKey);
+      const pendingUid = String(p?.uid || p?.id || '').trim();
+
+      let replaced = false;
+      const nextSanitized: ReminderTask[] = [];
+      for (const item of sanitized) {
+        const itemTitleKey = normalizeReminderTitle(item.title);
+        const matchesOpen =
+          !item.isCompleted &&
+          (matchKeys.has(itemTitleKey) ||
+            (pendingUid !== '' && (item.uid === pendingUid || item.id === pendingUid)));
+
+        if (matchesOpen) {
+          if (!replaced) {
+            nextSanitized.push(p);
+            replaced = true;
+          }
+        } else {
+          nextSanitized.push(item);
+        }
       }
+
+      if (!replaced) {
+        nextSanitized.unshift(p);
+      }
+      sanitized = nextSanitized;
     }
 
     // Preserve any in-flight mobile check-offs made after syncSnapshotAt (between Step 1 GET and Step 5 POST)
-    const currentSynced = await getSyncedReminders();
+    const currentSynced = await getSyncedReminders({ throwOnError: true });
     const snapshotMs = syncSnapshotAt ? new Date(syncSnapshotAt).getTime() : Date.now() - 15000;
     const recentCompletions = new Map<string, string>();
     for (const existing of currentSynced) {
