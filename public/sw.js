@@ -1,4 +1,4 @@
-const CACHE_NAME = 'life-os-v4';
+const CACHE_NAME = 'life-os-v5';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -14,7 +14,23 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET' || event.request.url.includes('/api/')) {
+  if (event.request.method !== 'GET') {
+    return;
+  }
+
+  let requestUrl;
+  try {
+    requestUrl = new URL(event.request.url);
+  } catch {
+    return;
+  }
+
+  if (
+    (requestUrl.protocol !== 'http:' && requestUrl.protocol !== 'https:') ||
+    requestUrl.origin !== self.location.origin ||
+    requestUrl.pathname === '/api' ||
+    requestUrl.pathname.startsWith('/api/')
+  ) {
     return;
   }
 
@@ -22,12 +38,38 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
+        if (
+          networkResponse &&
+          networkResponse.status === 200 &&
+          (!networkResponse.type ||
+            networkResponse.type === 'basic' ||
+            networkResponse.type === 'default')
+        ) {
           const clone = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          const cacheWrite = caches
+            .open(CACHE_NAME)
+            .then((cache) => cache.put(event.request, clone))
+            .catch(() => {});
+          if (typeof event.waitUntil === 'function') {
+            event.waitUntil(cacheWrite);
+          }
         }
         return networkResponse;
       })
-      .catch(() => caches.match(event.request))
+      .catch(async () => {
+        try {
+          const cachedResponse = await caches.match(event.request);
+          if (cachedResponse) {
+            return cachedResponse;
+          }
+        } catch {
+          // Fall through to offline fallback response
+        }
+        return new Response('Offline', {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })
   );
 });
