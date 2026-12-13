@@ -6,12 +6,19 @@ export const maxDuration = 30;
 
 export async function GET() {
   try {
-    const [eventsResult, remindersResult, emailsResult, accountsResult, sendScopeResult] = await Promise.allSettled([
+    const gmailSyncPromise = (async () => {
+      const accounts = await getConnectedGoogleAccounts();
+      const [emailsResult, sendScopeResult] = await Promise.allSettled([
+        fetchRecentEmailsWithStatus(10, accounts),
+        hasGmailSendScope(accounts),
+      ]);
+      return { accounts, emailsResult, sendScopeResult };
+    })();
+
+    const [eventsResult, remindersResult, gmailBundleResult] = await Promise.allSettled([
       fetchLiveCalendarEventsWithStatus(14, 60),
       fetchLiveReminders(),
-      fetchRecentEmailsWithStatus(10),
-      getConnectedGoogleAccounts(),
-      hasGmailSendScope(),
+      gmailSyncPromise,
     ]);
 
     const calendarPayload = eventsResult.status === 'fulfilled' ? eventsResult.value : null;
@@ -26,13 +33,17 @@ export async function GET() {
       eventsResult.status === 'fulfilled' && failedCalendars.length > 0 && !allCalendarsFailed;
 
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
-    const emailPayload = emailsResult.status === 'fulfilled' ? emailsResult.value : null;
+    const gmailBundle = gmailBundleResult.status === 'fulfilled' ? gmailBundleResult.value : null;
+    const emailsResult = gmailBundle ? gmailBundle.emailsResult : null;
+    const sendScopeResult = gmailBundle ? gmailBundle.sendScopeResult : null;
+    const emailPayload = emailsResult?.status === 'fulfilled' ? emailsResult.value : null;
     const emails = emailPayload ? emailPayload.threads : [];
     const failedAccounts = emailPayload ? emailPayload.failedAccounts : [];
-    const gmailAccounts = accountsResult.status === 'fulfilled' ? accountsResult.value.map(a => a.email) : [];
-    const emailSendReady = sendScopeResult.status === 'fulfilled' ? sendScopeResult.value : false;
+    const gmailAccounts = gmailBundle ? gmailBundle.accounts.map(a => a.email) : [];
+    const emailSendReady = sendScopeResult?.status === 'fulfilled' ? sendScopeResult.value : false;
     const allGmailAccountsFailed =
-      emailsResult.status === 'rejected' ||
+      gmailBundleResult.status === 'rejected' ||
+      emailsResult?.status === 'rejected' ||
       (gmailAccounts.length > 0 && emails.length === 0 && failedAccounts.length >= gmailAccounts.length);
 
     const health = {
@@ -59,7 +70,9 @@ export async function GET() {
       gmail: {
         status: allGmailAccountsFailed ? 'ERROR' : 'OK',
         message:
-          emailsResult.status === 'rejected'
+          gmailBundleResult.status === 'rejected'
+            ? gmailBundleResult.reason?.message
+            : emailsResult?.status === 'rejected'
             ? emailsResult.reason?.message
             : allGmailAccountsFailed && failedAccounts.length > 0
             ? failedAccounts.map(f => `${f.email}: ${f.error}`).join('; ')

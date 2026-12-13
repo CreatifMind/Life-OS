@@ -7,7 +7,14 @@ import { EmailThread, DailyBriefing, ConnectedGmailAccount, ReminderTask } from 
 import { getAppSetting, saveAppSetting } from './db';
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+const inFlightTokenRefreshes = new Map<string, Promise<string>>();
 const GMAIL_API_TIMEOUT_MS = 10000;
+
+function evictCachedToken(refreshToken?: string): void {
+  if (!refreshToken) return;
+  tokenCache.delete(refreshToken);
+  inFlightTokenRefreshes.delete(refreshToken);
+}
 
 async function parseJsonObjectSafe(res: Response): Promise<Record<string, any> | null> {
   try {
@@ -56,7 +63,7 @@ function parseStoredGoogleAccounts(raw: string | null): {
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
-      return { isManagedInDb: false, accounts: [], shouldPersistCleanup: false };
+      return { isManagedInDb: true, accounts: [], shouldPersistCleanup: false };
     }
 
     const seen = new Set<string>();
@@ -86,7 +93,7 @@ function parseStoredGoogleAccounts(raw: string | null): {
 
     return { isManagedInDb: true, accounts: cleaned, shouldPersistCleanup };
   } catch {
-    return { isManagedInDb: false, accounts: [], shouldPersistCleanup: false };
+    return { isManagedInDb: true, accounts: [], shouldPersistCleanup: false };
   }
 }
 
@@ -126,7 +133,7 @@ export async function getConnectedGoogleAccounts(): Promise<ConnectedGmailAccoun
   // Backward-compatibility: only import legacy GOOGLE_REFRESH_TOKEN before GOOGLE_ACCOUNTS is managed in DB
   if (!parsed.isManagedInDb) {
     const legacyDbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN', { throwOnError: hasDb });
-    const legacyToken = legacyDbToken || getEnvRefreshToken();
+    const legacyToken = legacyDbToken !== null ? legacyDbToken : getEnvRefreshToken();
     if (legacyToken && !accounts.some(a => a.refreshToken === legacyToken)) {
       try {
         const accessToken = await getFreshAccessToken(legacyToken);
@@ -170,10 +177,8 @@ export async function saveConnectedGoogleAccount(email: string, refreshToken: st
   }
 
   await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(accounts));
-  if (previousRefreshToken) {
-    tokenCache.delete(previousRefreshToken);
-  }
-  tokenCache.delete(refreshToken);
+  evictCachedToken(previousRefreshToken);
+  evictCachedToken(refreshToken);
   return accounts;
 }
 
@@ -185,21 +190,19 @@ export async function removeConnectedGoogleAccount(email: string): Promise<Conne
   await saveAppSetting('GOOGLE_ACCOUNTS', JSON.stringify(filtered));
 
   for (const removed of removedAccounts) {
-    if (removed.refreshToken) {
-      tokenCache.delete(removed.refreshToken);
-    }
+    evictCachedToken(removed.refreshToken);
   }
 
   // Keep legacy GOOGLE_REFRESH_TOKEN aligned with remaining accounts (or clear if removed)
   const legacyDbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN');
   if (legacyDbToken && !filtered.some(a => a.refreshToken === legacyDbToken)) {
     await saveAppSetting('GOOGLE_REFRESH_TOKEN', filtered[0]?.refreshToken || '');
-    tokenCache.delete(legacyDbToken);
+    evictCachedToken(legacyDbToken);
   }
 
   const envToken = getEnvRefreshToken();
   if (envToken && !filtered.some(a => a.refreshToken === envToken)) {
-    tokenCache.delete(envToken);
+    evictCachedToken(envToken);
   }
 
   return filtered;
@@ -216,7 +219,7 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
       activeRefreshToken = parsed.accounts[0].refreshToken;
     } else if (!parsed.isManagedInDb) {
       const dbToken = await getAppSetting('GOOGLE_REFRESH_TOKEN', { throwOnError: hasDb });
-      activeRefreshToken = dbToken || getEnvRefreshToken();
+      activeRefreshToken = dbToken !== null ? dbToken : getEnvRefreshToken();
     }
   }
 
@@ -231,38 +234,63 @@ export async function getFreshAccessToken(refreshTokenOverride?: string): Promis
     return cached.token;
   }
 
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: activeRefreshToken,
-      grant_type: 'refresh_token',
-    }),
-  });
-
-  const data = await parseJsonObjectSafe(res);
-  if (!res.ok || !data || data.error || !data.access_token) {
-    const detail =
-      data?.error_description ||
-      (typeof data?.error === 'string' ? data.error : data?.error?.message) ||
-      (!res.ok ? res.statusText || `HTTP ${res.status}` : 'Invalid token response');
-    throw new Error(`Failed to refresh Google access token: ${detail}`);
+  const existingRefresh = inFlightTokenRefreshes.get(activeRefreshToken);
+  if (existingRefresh) {
+    return existingRefresh;
   }
 
-  tokenCache.set(activeRefreshToken, {
-    token: data.access_token,
-    expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
-  });
+  const refreshTokenKey = activeRefreshToken;
+  let settled = false;
+  let refreshPromise: Promise<string> | null = null;
+  refreshPromise = (async () => {
+    try {
+      const res = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshTokenKey,
+          grant_type: 'refresh_token',
+        }),
+      });
 
-  return data.access_token;
+      const data = await parseJsonObjectSafe(res);
+      if (!res.ok || !data || data.error || !data.access_token) {
+        const detail =
+          data?.error_description ||
+          (typeof data?.error === 'string' ? data.error : data?.error?.message) ||
+          (!res.ok ? res.statusText || `HTTP ${res.status}` : 'Invalid token response');
+        throw new Error(`Failed to refresh Google access token: ${detail}`);
+      }
+
+      if (refreshPromise && inFlightTokenRefreshes.get(refreshTokenKey) === refreshPromise) {
+        tokenCache.set(refreshTokenKey, {
+          token: data.access_token,
+          expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
+        });
+      }
+
+      return data.access_token;
+    } finally {
+      settled = true;
+      if (refreshPromise && inFlightTokenRefreshes.get(refreshTokenKey) === refreshPromise) {
+        inFlightTokenRefreshes.delete(refreshTokenKey);
+      }
+    }
+  })();
+
+  if (!settled) {
+    inFlightTokenRefreshes.set(refreshTokenKey, refreshPromise);
+  }
+
+  return refreshPromise;
 }
 
-export async function hasGmailSendScope(): Promise<boolean> {
+export async function hasGmailSendScope(accountsOverride?: ConnectedGmailAccount[]): Promise<boolean> {
   try {
-    const accounts = await getConnectedGoogleAccounts();
+    const accounts = accountsOverride ?? (await getConnectedGoogleAccounts());
     const checkToken = async (token: string) => {
       const res = await fetch(
         `https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(token)}`,
@@ -939,6 +967,27 @@ export async function replyToEmail(params: {
   return true;
 }
 
+function parseEmailReceivedAt(dateHeader?: string, internalDate?: string | number): string {
+  if (typeof dateHeader === 'string' && dateHeader.trim()) {
+    const parsedHeader = new Date(dateHeader);
+    if (!Number.isNaN(parsedHeader.getTime())) {
+      return parsedHeader.toISOString();
+    }
+  }
+
+  if (internalDate !== undefined && internalDate !== null && String(internalDate).trim() !== '') {
+    const ms = Number(internalDate);
+    if (Number.isFinite(ms) && ms > 0) {
+      const parsedInternal = new Date(ms);
+      if (!Number.isNaN(parsedInternal.getTime())) {
+        return parsedInternal.toISOString();
+      }
+    }
+  }
+
+  return new Date().toISOString();
+}
+
 async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults: number): Promise<EmailThread[]> {
   const accessToken = await getFreshAccessToken(account.refreshToken);
 
@@ -984,9 +1033,9 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
       if (!msg || msg.error) return null;
       const headers = msg.payload?.headers || [];
 
-      const subject = headers.find((h: any) => h.name.toLowerCase() === 'subject')?.value || '(No Subject)';
-      const from = headers.find((h: any) => h.name.toLowerCase() === 'from')?.value || 'Unknown';
-      const date = headers.find((h: any) => h.name.toLowerCase() === 'date')?.value || new Date().toISOString();
+      const subject = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'subject')?.value || '(No Subject)';
+      const from = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'from')?.value || 'Unknown';
+      const dateHeader = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'date')?.value;
 
       let senderName = from;
       let senderEmail = from;
@@ -1006,7 +1055,7 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
         senderName: senderName || senderEmail,
         senderEmail,
         subject,
-        receivedAt: new Date(date).toISOString(),
+        receivedAt: parseEmailReceivedAt(dateHeader, msg.internalDate),
         snippet: decodeEntities(msg.snippet || ''),
         isUnread,
         isImportant,
@@ -1034,8 +1083,11 @@ export interface FetchEmailsWithStatusResult {
   totalAccounts: number;
 }
 
-export async function fetchRecentEmailsWithStatus(maxResults = 10): Promise<FetchEmailsWithStatusResult> {
-  const accounts = await getConnectedGoogleAccounts();
+export async function fetchRecentEmailsWithStatus(
+  maxResults = 10,
+  accountsOverride?: ConnectedGmailAccount[]
+): Promise<FetchEmailsWithStatusResult> {
+  const accounts = accountsOverride ?? (await getConnectedGoogleAccounts());
   if (accounts.length === 0) {
     throw new Error('No Google accounts connected');
   }
@@ -1061,7 +1113,11 @@ export async function fetchRecentEmailsWithStatus(maxResults = 10): Promise<Fetc
   });
 
   const threads = allThreads
-    .sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime())
+    .sort((a, b) => {
+      const timeA = new Date(a.receivedAt).getTime();
+      const timeB = new Date(b.receivedAt).getTime();
+      return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+    })
     .slice(0, Math.max(maxResults, 15));
 
   return { threads, failedAccounts, totalAccounts: accounts.length };
