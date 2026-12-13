@@ -32,6 +32,7 @@ export default function DashboardPage() {
   const [health, setHealth] = useState<SyncHealthStatus | undefined>(undefined);
   const [lastSyncTime, setLastSyncTime] = useState<string>('');
   const lastSyncMsRef = useRef<number>(0);
+  const syncInFlightRef = useRef<boolean>(false);
 
   const [isSyncing, setIsSyncing] = useState<boolean>(true);
   const [isBriefingLoading, setIsBriefingLoading] = useState<boolean>(false);
@@ -62,6 +63,9 @@ export default function DashboardPage() {
 
   // 1. Initial Load & Synchronization
   const handleSyncData = useCallback(async () => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    lastSyncMsRef.current = Date.now();
     try {
       setIsSyncing(true);
       setSyncError(null);
@@ -89,6 +93,7 @@ export default function DashboardPage() {
     } catch (err: any) {
       setSyncError(err?.message || 'Sync failed. Please try again.');
     } finally {
+      syncInFlightRef.current = false;
       setIsSyncing(false);
     }
   }, []);
@@ -153,6 +158,9 @@ export default function DashboardPage() {
 
   // 3. Unified Sync Action (single-pass: fetches /api/sync once and passes that data directly to briefing generator)
   const handleFullSync = useCallback(async () => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    lastSyncMsRef.current = Date.now();
     setIsSyncing(true);
     setIsBriefingLoading(true);
     setSyncError(null);
@@ -197,6 +205,7 @@ export default function DashboardPage() {
     } catch (err: any) {
       setSyncError(err?.message || 'Full sync failed. Please try again.');
     } finally {
+      syncInFlightRef.current = false;
       setIsSyncing(false);
       setIsBriefingLoading(false);
     }
@@ -227,6 +236,7 @@ export default function DashboardPage() {
   // Quiet background auto-refresh (regenerates on focus / iOS PWA visibility resume after 5m, or every 15m)
   useEffect(() => {
     const maybeSync = () => {
+      if (syncInFlightRef.current) return;
       if (Date.now() - lastSyncMsRef.current > 5 * 60 * 1000) {
         handleFullSync();
       }
@@ -239,7 +249,7 @@ export default function DashboardPage() {
     window.addEventListener('focus', maybeSync);
     document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && !syncInFlightRef.current) {
         handleFullSync();
       }
     }, 15 * 60 * 1000);
