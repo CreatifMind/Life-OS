@@ -43,6 +43,7 @@ export default function DashboardPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [trashedToast, setTrashedToast] = useState<{ email: EmailThread; isUndoing: boolean } | null>(null);
   const trashedToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const trashedToastIdRef = useRef<number>(0);
 
   // Modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -439,6 +440,7 @@ export default function DashboardPage() {
   }, []);
 
   const dismissTrashedToast = useCallback(() => {
+    trashedToastIdRef.current += 1;
     if (trashedToastTimerRef.current) {
       clearTimeout(trashedToastTimerRef.current);
       trashedToastTimerRef.current = null;
@@ -447,20 +449,25 @@ export default function DashboardPage() {
   }, []);
 
   const showTrashedToast = useCallback((email: EmailThread) => {
+    const toastId = ++trashedToastIdRef.current;
     if (trashedToastTimerRef.current) {
       clearTimeout(trashedToastTimerRef.current);
     }
     setTrashedToast({ email, isUndoing: false });
     trashedToastTimerRef.current = setTimeout(() => {
-      setTrashedToast(null);
-      trashedToastTimerRef.current = null;
+      if (trashedToastIdRef.current === toastId) {
+        setTrashedToast(null);
+        trashedToastTimerRef.current = null;
+      }
     }, 8000);
   }, []);
 
   useEffect(() => {
     return () => {
+      trashedToastIdRef.current += 1;
       if (trashedToastTimerRef.current) {
         clearTimeout(trashedToastTimerRef.current);
+        trashedToastTimerRef.current = null;
       }
     };
   }, []);
@@ -511,6 +518,7 @@ export default function DashboardPage() {
   const handleUndoTrash = async () => {
     if (!trashedToast || trashedToast.isUndoing) return;
     const { email } = trashedToast;
+    const activeToastId = trashedToastIdRef.current;
     if (trashedToastTimerRef.current) {
       clearTimeout(trashedToastTimerRef.current);
       trashedToastTimerRef.current = null;
@@ -527,10 +535,14 @@ export default function DashboardPage() {
         }),
       });
       restoreEmailSorted(email);
-      setTrashedToast(null);
+      if (trashedToastIdRef.current === activeToastId) {
+        setTrashedToast(null);
+      }
     } catch (err: any) {
       setSyncError(err?.message || 'Failed to restore email from Gmail Trash.');
-      setTrashedToast(null);
+      if (trashedToastIdRef.current === activeToastId) {
+        showTrashedToast(email);
+      }
     }
   };
 
