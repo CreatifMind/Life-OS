@@ -988,6 +988,70 @@ function parseEmailReceivedAt(dateHeader?: string, internalDate?: string | numbe
   return new Date().toISOString();
 }
 
+function decodeEmailEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;|&rsquo;|&lsquo;/gi, "'")
+    .replace(/&ldquo;|&rdquo;/gi, '"')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function parseSenderHeader(from: string): { senderName: string; senderEmail: string } {
+  let senderName = from;
+  let senderEmail = from;
+  const emailMatch = /<([^>]+)>/.exec(from);
+  if (emailMatch) {
+    senderEmail = emailMatch[1];
+    senderName = from.replace(emailMatch[0], '').trim().replace(/^"|"$/g, '');
+  }
+  return { senderName: senderName || senderEmail, senderEmail };
+}
+
+function parseGmailMessageRecord(
+  accountEmail: string,
+  msg: Record<string, any>,
+  fallbackThreadId?: string,
+  includeBody = false
+): SearchedEmailItem {
+  const headers = msg.payload?.headers || [];
+  const subject =
+    headers.find((h: any) => String(h?.name || '').toLowerCase() === 'subject')?.value || '(No Subject)';
+  const from =
+    headers.find((h: any) => String(h?.name || '').toLowerCase() === 'from')?.value || 'Unknown';
+  const dateHeader =
+    headers.find((h: any) => String(h?.name || '').toLowerCase() === 'date')?.value;
+
+  const { senderName, senderEmail } = parseSenderHeader(from);
+  const labelIds = Array.isArray(msg.labelIds) ? msg.labelIds : [];
+
+  const item: SearchedEmailItem = {
+    id: `${accountEmail}:${msg.id}`,
+    threadId: msg.threadId || fallbackThreadId || msg.id,
+    accountEmail,
+    senderName,
+    senderEmail,
+    subject: decodeEmailEntities(subject),
+    receivedAt: parseEmailReceivedAt(dateHeader, msg.internalDate),
+    snippet: decodeEmailEntities(msg.snippet || ''),
+    isUnread: labelIds.includes('UNREAD'),
+    isImportant: labelIds.includes('IMPORTANT'),
+  };
+
+  if (includeBody) {
+    const rawBody = extractBodyFromPayload(msg.payload) || item.snippet;
+    item.bodyText = rawBody.length > 4000 ? `${rawBody.slice(0, 4000)}\n...(truncated)` : rawBody;
+  }
+
+  return item;
+}
+
 async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults: number): Promise<EmailThread[]> {
   const accessToken = await getFreshAccessToken(account.refreshToken);
 
@@ -1003,20 +1067,6 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
   }
   const messages = listData.messages || [];
 
-  const decodeEntities = (s: string) =>
-    s
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&amp;/gi, '&')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;|&apos;|&rsquo;|&lsquo;/gi, "'")
-      .replace(/&ldquo;|&rdquo;/gi, '"')
-      .replace(/&mdash;/gi, '—')
-      .replace(/&ndash;/gi, '–')
-      .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
-      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-
   const results = await Promise.allSettled(
     messages.map(async (item: any): Promise<EmailThread | null> => {
       const msgRes = await fetch(
@@ -1031,35 +1081,7 @@ async function fetchEmailsForAccount(account: ConnectedGmailAccount, maxResults:
 
       const msg = await parseJsonObjectSafe(msgRes);
       if (!msg || msg.error) return null;
-      const headers = msg.payload?.headers || [];
-
-      const subject = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'subject')?.value || '(No Subject)';
-      const from = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'from')?.value || 'Unknown';
-      const dateHeader = headers.find((h: any) => String(h?.name || '').toLowerCase() === 'date')?.value;
-
-      let senderName = from;
-      let senderEmail = from;
-      const emailMatch = /<([^>]+)>/.exec(from);
-      if (emailMatch) {
-        senderEmail = emailMatch[1];
-        senderName = from.replace(emailMatch[0], '').trim().replace(/^"|"$/g, '');
-      }
-
-      const isImportant = (msg.labelIds || []).includes('IMPORTANT');
-      const isUnread = (msg.labelIds || []).includes('UNREAD');
-
-      return {
-        id: `${account.email}:${item.id}`,
-        threadId: item.threadId,
-        accountEmail: account.email,
-        senderName: senderName || senderEmail,
-        senderEmail,
-        subject,
-        receivedAt: parseEmailReceivedAt(dateHeader, msg.internalDate),
-        snippet: decodeEntities(msg.snippet || ''),
-        isUnread,
-        isImportant,
-      };
+      return parseGmailMessageRecord(account.email, msg, item.threadId, false);
     })
   );
 
@@ -1121,6 +1143,154 @@ export async function fetchRecentEmailsWithStatus(
     .slice(0, Math.max(maxResults, 15));
 
   return { threads, failedAccounts, totalAccounts: accounts.length };
+}
+
+export interface SearchEmailsOptions {
+  query: string;
+  maxResults?: number;
+  accountEmail?: string;
+  includeBody?: boolean;
+}
+
+export interface SearchedEmailItem extends EmailThread {
+  bodyText?: string;
+}
+
+export interface SearchEmailsWithStatusResult {
+  emails: SearchedEmailItem[];
+  failedAccounts: FailedGmailAccount[];
+  totalAccounts: number;
+  query: string;
+}
+
+async function searchAccountMessages(
+  account: ConnectedGmailAccount,
+  query: string,
+  maxResults: number,
+  includeBody: boolean
+): Promise<SearchedEmailItem[]> {
+  const accessToken = await getFreshAccessToken(account.refreshToken);
+  const stubs: Array<{ id: string; threadId?: string }> = [];
+  let pageToken: string | undefined;
+
+  while (stubs.length < maxResults) {
+    const remaining = maxResults - stubs.length;
+    const pageLimit = Math.min(100, remaining);
+    const params = new URLSearchParams({ maxResults: String(pageLimit) });
+    if (query) params.set('q', query);
+    if (pageToken) params.set('pageToken', pageToken);
+
+    const listRes = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages?${params.toString()}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
+      }
+    );
+    const listData = await parseJsonObjectSafe(listRes);
+    if (!listRes.ok || !listData || listData.error) {
+      throw new Error(buildGmailErrorMessage(`Gmail search error (${account.email})`, listRes, listData));
+    }
+
+    const batch: Array<{ id: string; threadId?: string }> = Array.isArray(listData.messages)
+      ? listData.messages
+      : [];
+    for (const stub of batch) {
+      if (stub?.id) {
+        stubs.push({ id: stub.id, threadId: stub.threadId });
+        if (stubs.length >= maxResults) break;
+      }
+    }
+
+    if (!listData.nextPageToken || batch.length === 0) break;
+    pageToken = String(listData.nextPageToken);
+  }
+
+  const formatQuery = includeBody
+    ? 'format=full'
+    : 'format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Date';
+
+  const items: SearchedEmailItem[] = [];
+  const BATCH_SIZE = 10;
+  for (let i = 0; i < stubs.length; i += BATCH_SIZE) {
+    const chunk = stubs.slice(i, i + BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      chunk.map(async (stub): Promise<SearchedEmailItem | null> => {
+        const msgRes = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(stub.id)}?${formatQuery}`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
+          }
+        );
+        if (!msgRes.ok) return null;
+        const msg = await parseJsonObjectSafe(msgRes);
+        if (!msg || msg.error) return null;
+        return parseGmailMessageRecord(account.email, msg, stub.threadId, includeBody);
+      })
+    );
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) {
+        items.push(r.value);
+      }
+    }
+  }
+
+  return items;
+}
+
+export async function searchEmailsWithStatus(
+  options: SearchEmailsOptions
+): Promise<SearchEmailsWithStatusResult> {
+  const allAccounts = await getConnectedGoogleAccounts();
+  if (allAccounts.length === 0) {
+    throw new Error('No Google accounts connected');
+  }
+
+  const filterEmail = options.accountEmail?.trim().toLowerCase();
+  const targetAccounts = filterEmail
+    ? allAccounts.filter(a => a.email.toLowerCase() === filterEmail)
+    : allAccounts;
+
+  if (targetAccounts.length === 0) {
+    throw new Error(`Google account "${options.accountEmail}" is not connected`);
+  }
+
+  const query = (options.query ?? '').trim();
+  const perAccountMax = Math.max(1, Math.min(200, Math.trunc(options.maxResults ?? 50)));
+  const includeBody = Boolean(options.includeBody);
+
+  const settled = await Promise.allSettled(
+    targetAccounts.map(acc => searchAccountMessages(acc, query, perAccountMax, includeBody))
+  );
+
+  const emails: SearchedEmailItem[] = [];
+  const failedAccounts: FailedGmailAccount[] = [];
+
+  settled.forEach((res, idx) => {
+    const acc = targetAccounts[idx];
+    if (res.status === 'fulfilled') {
+      emails.push(...res.value);
+    } else {
+      failedAccounts.push({
+        email: acc.email,
+        error: res.reason?.message || 'Failed to search account',
+      });
+    }
+  });
+
+  emails.sort((a, b) => {
+    const timeA = new Date(a.receivedAt).getTime();
+    const timeB = new Date(b.receivedAt).getTime();
+    return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+  });
+
+  return {
+    emails,
+    failedAccounts,
+    totalAccounts: targetAccounts.length,
+    query,
+  };
 }
 
 export async function fetchRecentEmails(maxResults = 10): Promise<EmailThread[]> {
