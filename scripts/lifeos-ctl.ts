@@ -56,6 +56,7 @@ function printUsage(): void {
       "  accounts",
       "  gmail search --query <q> [--limit 50] [--account <email>] [--include-body]",
       "  gmail read <id> [--account <email>]",
+      "  gmail read-batch --ids <id1,id2,...> [--max-body-chars 2500]",
       "  calendar list [--days 14] [--past 7]",
       "  reminders list",
       "  briefing latest",
@@ -142,6 +143,62 @@ async function main(): Promise<void> {
       const { htmlBody: _ignoredHtml, ...cleanDetail } = detail;
       void _ignoredHtml;
       printJson(cleanDetail);
+      process.exit(0);
+    }
+
+    if (sub === "read-batch") {
+      const rawIds = getFlag(rest, "--ids") ?? "";
+      const ids = Array.from(
+        new Set(
+          rawIds
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 30);
+      if (ids.length === 0) {
+        throw new Error(
+          "Usage: gmail read-batch --ids <id1,id2,...> [--max-body-chars 2500]"
+        );
+      }
+
+      const maxCharsRaw = Number(getFlag(rest, "--max-body-chars") ?? "2500");
+      const maxBodyChars = Number.isFinite(maxCharsRaw)
+        ? Math.max(200, Math.min(20000, Math.trunc(maxCharsRaw)))
+        : 2500;
+
+      const emails: Array<Record<string, unknown>> = [];
+      const failed: Array<{ id: string; error: string }> = [];
+      const BATCH_SIZE = 8;
+
+      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+        const chunk = ids.slice(i, i + BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          chunk.map((id) => fetchEmailDetail(id))
+        );
+        settled.forEach((res, idx) => {
+          const reqId = chunk[idx];
+          if (res.status === "fulfilled") {
+            const { htmlBody: _ignoredHtml, body, ...restDetail } = res.value;
+            void _ignoredHtml;
+            const trimmedBody =
+              body.length > maxBodyChars
+                ? `${body.slice(0, maxBodyChars)}\n...(truncated)`
+                : body;
+            emails.push({ ...restDetail, body: trimmedBody });
+          } else {
+            failed.push({
+              id: reqId,
+              error:
+                res.reason instanceof Error
+                  ? res.reason.message
+                  : String(res.reason ?? "Failed to read message"),
+            });
+          }
+        });
+      }
+
+      printJson({ emails, failed, requested: ids.length });
       process.exit(0);
     }
 
