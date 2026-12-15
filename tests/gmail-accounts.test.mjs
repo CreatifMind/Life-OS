@@ -31,6 +31,9 @@ registerHooks({
     if (specifier === '@/lib/types' || specifier === './types') {
       return { url: 'test-stub://types', shortCircuit: true };
     }
+    if (specifier === '@/lib/gemini') {
+      return { url: 'test-stub://gemini', shortCircuit: true };
+    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
@@ -45,6 +48,13 @@ registerHooks({
           export const NextRequest = nextServer.NextRequest;
           export const NextResponse = nextServer.NextResponse;
         `,
+        shortCircuit: true,
+      };
+    }
+    if (url === 'test-stub://gemini') {
+      return {
+        format: 'module',
+        source: `export async function callGemini() { return ''; }`,
         shortCircuit: true,
       };
     }
@@ -99,6 +109,8 @@ registerHooks({
 const { NextRequest } = await import('next/server');
 const gmail = await import('../lib/gmail.ts');
 const gmailAccountsRoute = await import('../app/api/gmail/accounts/route.ts');
+const gmailMessageRoute = await import('../app/api/gmail/message/route.ts');
+const gmailAttachmentRoute = await import('../app/api/gmail/attachment/route.ts');
 
 const originalEnv = { ...process.env };
 const originalFetch = globalThis.fetch;
@@ -364,4 +376,179 @@ test('transient DB read failure does not silently fall back to env token or over
     /Failed to read GOOGLE_ACCOUNTS from database/
   );
   assert.equal(dbState.appSettings.has('GOOGLE_ACCOUNTS'), false);
+});
+
+test('Gmail actions fail with account-not-connected error instead of falling back to primary account', async () => {
+  dbState.appSettings.set(
+    'GOOGLE_ACCOUNTS',
+    JSON.stringify([
+      { email: 'primary@gmail.com', refreshToken: 'primary-refresh', addedAt: '2026-12-10T00:00:00.000Z' },
+    ])
+  );
+
+  let fetchCalls = 0;
+  globalThis.fetch = async url => {
+    fetchCalls += 1;
+    throw new Error(`Unexpected upstream fetch to ${String(url)}`);
+  };
+
+  const assertNotConnected = async (fn, expectedEmail) => {
+    await assert.rejects(fn, err => {
+      assert.ok(err instanceof gmail.GmailAccountNotConnectedError);
+      assert.equal(err.accountEmail, expectedEmail);
+      assert.equal(err.message, `Google account "${expectedEmail}" is not connected`);
+      return true;
+    });
+  };
+
+  // Explicit missing accountEmail
+  await assertNotConnected(() => gmail.fetchEmailDetail('msg-1', 'work@company.com'), 'work@company.com');
+  await assertNotConnected(() => gmail.fetchEmailAttachment('msg-1', 'att-1', 'work@company.com'), 'work@company.com');
+  await assertNotConnected(() => gmail.modifyEmailLabels('msg-1', 'work@company.com', ['UNREAD']), 'work@company.com');
+  await assertNotConnected(() => gmail.trashEmail('msg-1', 'work@company.com'), 'work@company.com');
+  await assertNotConnected(() => gmail.untrashEmail('msg-1', 'work@company.com'), 'work@company.com');
+  await assertNotConnected(
+    () =>
+      gmail.replyToEmail({
+        threadId: 'thread-1',
+        to: 'bob@example.com',
+        subject: 'Status',
+        body: 'Update',
+        accountEmail: 'work@company.com',
+      }),
+    'work@company.com'
+  );
+  await assertNotConnected(
+    () => gmail.searchEmailsWithStatus({ query: 'invoice', accountEmail: ' work@company.com ' }),
+    'work@company.com'
+  );
+
+  // Inferred missing account from prefixed IDs (including when explicit accountEmail is whitespace)
+  await assertNotConnected(() => gmail.fetchEmailDetail('work@company.com:msg-1'), 'work@company.com');
+  await assertNotConnected(() => gmail.fetchEmailDetail('work@company.com:msg-1', '   '), 'work@company.com');
+  await assertNotConnected(() => gmail.fetchEmailAttachment('work@company.com:msg-1', 'att-1'), 'work@company.com');
+  await assertNotConnected(() => gmail.modifyEmailLabels('work@company.com:msg-1', undefined, ['UNREAD']), 'work@company.com');
+  await assertNotConnected(() => gmail.trashEmail('work@company.com:msg-1'), 'work@company.com');
+  await assertNotConnected(() => gmail.untrashEmail('work@company.com:msg-1'), 'work@company.com');
+  await assertNotConnected(
+    () =>
+      gmail.replyToEmail({
+        threadId: 'work@company.com:thread-1',
+        to: 'bob@example.com',
+        subject: 'Status',
+        body: 'Update',
+      }),
+    'work@company.com'
+  );
+
+  assert.equal(fetchCalls, 0, 'Must never refresh primary token or call Gmail API when target account is missing');
+});
+
+test('Gmail actions still match requested accounts case-insensitively and default to primary only when no account is requested', async () => {
+  dbState.appSettings.set(
+    'GOOGLE_ACCOUNTS',
+    JSON.stringify([
+      { email: 'primary@gmail.com', refreshToken: 'primary-refresh', addedAt: '2026-12-10T00:00:00.000Z' },
+      { email: 'work@company.com', refreshToken: 'work-refresh', addedAt: '2026-12-10T00:00:00.000Z' },
+    ])
+  );
+
+  const usedRefreshTokens = [];
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    if (href === 'https://oauth2.googleapis.com/token') {
+      const body = init?.body instanceof URLSearchParams ? init.body : new URLSearchParams(String(init?.body || ''));
+      const rt = body.get('refresh_token') || '';
+      usedRefreshTokens.push(rt);
+      return new Response(JSON.stringify({ access_token: `access:${rt}`, expires_in: 3600 }), { status: 200 });
+    }
+    if (href.includes('/messages/msg-work/trash')) {
+      assert.equal(init?.headers?.Authorization, 'Bearer access:work-refresh');
+      return new Response(JSON.stringify({ id: 'msg-work' }), { status: 200 });
+    }
+    if (href.includes('/messages/msg-primary/trash')) {
+      assert.equal(init?.headers?.Authorization, 'Bearer access:primary-refresh');
+      return new Response(JSON.stringify({ id: 'msg-primary' }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch URL: ${href}`);
+  };
+
+  assert.equal(await gmail.trashEmail('msg-work', '  WORK@Company.com  '), true);
+  assert.equal(await gmail.trashEmail('msg-primary'), true);
+  assert.deepEqual(usedRefreshTokens, ['work-refresh', 'primary-refresh']);
+});
+
+test('Gmail message and attachment API routes return 404 when requested or inferred account is not connected', async () => {
+  dbState.appSettings.set(
+    'GOOGLE_ACCOUNTS',
+    JSON.stringify([
+      { email: 'primary@gmail.com', refreshToken: 'primary-refresh', addedAt: '2026-12-10T00:00:00.000Z' },
+    ])
+  );
+
+  let fetchCalls = 0;
+  globalThis.fetch = async url => {
+    fetchCalls += 1;
+    throw new Error(`Unexpected upstream fetch to ${String(url)}`);
+  };
+
+  // GET /api/gmail/message with explicit missing account
+  const getMsgRes = await gmailMessageRoute.GET(
+    new NextRequest('https://app.example.com/api/gmail/message?id=msg-1&account=removed@company.com')
+  );
+  assert.equal(getMsgRes.status, 404);
+  assert.deepEqual(await getMsgRes.json(), {
+    success: false,
+    error: 'Google account "removed@company.com" is not connected',
+  });
+
+  // POST /api/gmail/message reply with omitted accountEmail but prefixed id
+  const replyRes = await gmailMessageRoute.POST(
+    new NextRequest('https://app.example.com/api/gmail/message', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'reply',
+        id: 'removed@company.com:msg-1',
+        threadId: 'thread-1',
+        to: 'alice@example.com',
+        subject: 'Hello',
+        replyBody: 'Replying now',
+      }),
+    })
+  );
+  assert.equal(replyRes.status, 404);
+  assert.deepEqual(await replyRes.json(), {
+    success: false,
+    error: 'Google account "removed@company.com" is not connected',
+  });
+
+  // POST /api/gmail/message trash with explicit missing account
+  const trashRes = await gmailMessageRoute.POST(
+    new NextRequest('https://app.example.com/api/gmail/message', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'trash',
+        id: 'msg-1',
+        accountEmail: 'removed@company.com',
+      }),
+    })
+  );
+  assert.equal(trashRes.status, 404);
+  assert.deepEqual(await trashRes.json(), {
+    success: false,
+    error: 'Google account "removed@company.com" is not connected',
+  });
+
+  // GET /api/gmail/attachment with prefixed messageId for missing account
+  const attRes = await gmailAttachmentRoute.GET(
+    new NextRequest('https://app.example.com/api/gmail/attachment?messageId=removed@company.com:msg-1&attachmentId=att-1')
+  );
+  assert.equal(attRes.status, 404);
+  assert.deepEqual(await attRes.json(), {
+    error: 'Google account "removed@company.com" is not connected',
+  });
+
+  assert.equal(fetchCalls, 0);
 });

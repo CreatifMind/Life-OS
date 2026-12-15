@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchEmailAttachment } from '@/lib/gmail';
+import { fetchEmailAttachment, GmailAccountNotConnectedError } from '@/lib/gmail';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
@@ -51,6 +51,7 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    const status = err instanceof GmailAccountNotConnectedError ? 404 : 500;
+    return NextResponse.json({ error: err.message }, { status });
   }
 }
