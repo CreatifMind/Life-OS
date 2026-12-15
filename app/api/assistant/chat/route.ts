@@ -125,6 +125,10 @@ export async function POST(req: Request) {
       );
     }
 
+    const remindersUnavailable = remindersResult.status === 'rejected';
+    if (remindersResult.status === 'rejected') {
+      console.warn('[Assistant] Reminders sync failed:', remindersResult.reason?.message || remindersResult.reason);
+    }
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
     const emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
     const assistantRules = rulesResult.status === 'fulfilled' ? rulesResult.value : [];
@@ -226,16 +230,22 @@ ${
 }
 
 === APPLE REMINDERS ===
-${reminders.length === 0 ? '(No reminders)' : reminders.map(r => {
-  let duePart = '';
-  if (r.dueDate) {
-    const d = new Date(r.dueDate);
-    if (!isNaN(d.getTime())) {
-      duePart = `, Due: ${d.toLocaleDateString('en-MY', { timeZone: activeTimeZone, weekday: 'short', month: 'short', day: 'numeric' })} at ${d.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })}`;
-    }
-  }
-  return `- [${r.isCompleted ? 'COMPLETED' : 'OPEN'}] "${r.title}" (List: ${r.listName}${duePart})${r.notes ? ` | Notes: ${r.notes}` : ''}`;
-}).join('\n')}
+${
+  remindersUnavailable
+    ? '(Reminders sync failed — reminders are temporarily unavailable; tell the user reminders are temporarily unavailable and do not state that there are no reminders or that the task list is empty)'
+    : reminders.length === 0
+    ? '(No reminders)'
+    : reminders.map(r => {
+        let duePart = '';
+        if (r.dueDate) {
+          const d = new Date(r.dueDate);
+          if (!isNaN(d.getTime())) {
+            duePart = `, Due: ${d.toLocaleDateString('en-MY', { timeZone: activeTimeZone, weekday: 'short', month: 'short', day: 'numeric' })} at ${d.toLocaleTimeString('en-MY', { timeZone: activeTimeZone, hour: 'numeric', minute: '2-digit', hour12: true })}`;
+          }
+        }
+        return `- [${r.isCompleted ? 'COMPLETED' : 'OPEN'}] "${r.title}" (List: ${r.listName}${duePart})${r.notes ? ` | Notes: ${r.notes}` : ''}`;
+      }).join('\n')
+}
 
 === UNREAD GMAIL MESSAGES ===
 ${emails.length === 0 ? '(No unread emails)' : emails.map(m => `- From: "${m.senderName}" <${m.senderEmail}> | Subject: "${m.subject}" | Date: ${m.receivedAt} | Snippet: "${m.snippet}"`).join('\n')}
@@ -735,6 +745,7 @@ ${USER_NAME} asks: "${message}"
       createdReminder: createdReminders[createdReminders.length - 1] || null,
       mutatedReminders,
       ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
+      ...(remindersUnavailable ? { remindersUnavailable: true } : {}),
     });
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });

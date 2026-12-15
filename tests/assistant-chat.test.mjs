@@ -10,8 +10,10 @@ const rootDir = path.resolve(__dirname, '..');
 const mockState = {
   events: [],
   reminders: [],
+  remindersError: null,
   emails: [],
   rules: [],
+  prompts: [],
   aiOutput: { reply: 'Done', actions: [] },
   addPendingReminderCalls: [],
   completeReminderCalls: [],
@@ -83,7 +85,9 @@ registerHooks({
             return { events: s.events, failedCalendars: [], totalCalendars: 2 };
           }
           export async function fetchLiveReminders() {
-            return globalThis.__assistantChatMock.reminders;
+            const s = globalThis.__assistantChatMock;
+            if (s.remindersError) throw s.remindersError;
+            return s.reminders;
           }
           export async function createAppleCalendarEvent(input) {
             return { id: 'created-1', ...input, calendarName: input.calendarName || 'Personal', isAllDay: Boolean(input.isAllDay) };
@@ -135,7 +139,8 @@ registerHooks({
       return {
         format: 'module',
         source: `
-          export async function callGeminiJson() {
+          export async function callGeminiJson(prompt) {
+            globalThis.__assistantChatMock.prompts.push(prompt);
             return globalThis.__assistantChatMock.aiOutput;
           }
         `,
@@ -197,8 +202,10 @@ const chatRoute = await import('../app/api/assistant/chat/route.ts');
 function resetMockState() {
   mockState.events = [];
   mockState.reminders = [];
+  mockState.remindersError = null;
   mockState.emails = [];
   mockState.rules = [];
+  mockState.prompts = [];
   mockState.aiOutput = { reply: 'Done', actions: [] };
   mockState.addPendingReminderCalls = [];
   mockState.completeReminderCalls = [];
@@ -630,4 +637,51 @@ test('COMPLETE_REMINDER appends clarification when paired with another succeeded
   assert.match(body.reply, /Multiple open reminders match "Pay"/);
   assert.match(body.reply, /"Pay electricity bill"/);
   assert.match(body.reply, /"Pay water bill"/);
+});
+
+test('passes a clear warning to the AI assistant when reminders fail to load instead of claiming there are none', async () => {
+  mockState.remindersError = new Error('Supabase connection timed out');
+  mockState.aiOutput = {
+    reply: 'Your reminders are temporarily unavailable right now.',
+    actions: [],
+  };
+
+  const res = await chatRoute.POST(makeChatRequest('What reminders do I have today?'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+
+  assert.equal(body.success, true);
+  assert.equal(body.remindersUnavailable, true);
+  assert.equal(mockState.prompts.length, 1);
+
+  const remindersSection = mockState.prompts[0]
+    .split('=== APPLE REMINDERS ===')[1]
+    .split('=== UNREAD GMAIL MESSAGES ===')[0];
+
+  assert.doesNotMatch(remindersSection, /\(No reminders\)/);
+  assert.match(remindersSection, /temporarily unavailable/i);
+  assert.match(remindersSection, /do not state that there are no reminders|task list is empty/i);
+});
+
+test('reports (No reminders) when reminders load successfully and the list is genuinely empty', async () => {
+  mockState.reminders = [];
+  mockState.aiOutput = {
+    reply: 'You have no open reminders.',
+    actions: [],
+  };
+
+  const res = await chatRoute.POST(makeChatRequest('What reminders do I have today?'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+
+  assert.equal(body.success, true);
+  assert.equal(body.remindersUnavailable, undefined);
+  assert.equal(mockState.prompts.length, 1);
+
+  const remindersSection = mockState.prompts[0]
+    .split('=== APPLE REMINDERS ===')[1]
+    .split('=== UNREAD GMAIL MESSAGES ===')[0];
+
+  assert.match(remindersSection, /\(No reminders\)/);
+  assert.doesNotMatch(remindersSection, /temporarily unavailable/i);
 });
