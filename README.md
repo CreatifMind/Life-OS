@@ -63,6 +63,12 @@ npm run dev
 ```
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
+### Local Cache Hygiene (macOS / iCloud Drive)
+Keep your local clone outside iCloud-synced `~/Documents` when possible so cloud sync does not create duplicate conflict files inside `.next/`. On macOS, `npm run dev` and `npm run build` automatically exclude `.next` from iCloud sync (`com.apple.fileprovider.ignore#P`) and prune conflict files in the build cache. If local TypeScript checks ever fail due to a stale or corrupted cache, run:
+```bash
+npm run clean && npm run build && npm run typecheck
+```
+
 ---
 
 ## Vercel Deployment Guide

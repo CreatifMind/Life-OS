@@ -3,10 +3,14 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "clean": "node scripts/clean-next-cache.mjs --full",
+    "predev": "node scripts/clean-next-cache.mjs --prepare",
     "dev": "next dev",
+    "prebuild": "node scripts/clean-next-cache.mjs --prepare",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "typecheck": "node scripts/clean-next-cache.mjs --conflicts-only && tsc --noEmit",
     "test:apple": "node scripts/test-apple-sync.mjs"
   },
   "dependencies": {
