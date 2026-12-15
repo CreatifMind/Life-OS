@@ -319,10 +319,20 @@ export async function hasGmailSendScope(accountsOverride?: ConnectedGmailAccount
   }
 }
 
-function stripAccountPrefix(id: string): { cleanId: string; inferredAccount?: string } {
+export class GmailAccountNotConnectedError extends Error {
+  readonly accountEmail: string;
+
+  constructor(accountEmail: string) {
+    super(`Google account "${accountEmail}" is not connected`);
+    this.name = 'GmailAccountNotConnectedError';
+    this.accountEmail = accountEmail;
+  }
+}
+
+export function stripAccountPrefix(id: string): { cleanId: string; inferredAccount?: string } {
   const idx = id.indexOf(':');
   if (idx > 0 && id.slice(0, idx).includes('@')) {
-    return { cleanId: id.slice(idx + 1), inferredAccount: id.slice(0, idx) };
+    return { cleanId: id.slice(idx + 1), inferredAccount: id.slice(0, idx).trim() };
   }
   return { cleanId: id };
 }
@@ -332,9 +342,14 @@ async function getAccessTokenForAccount(accountEmail?: string): Promise<{ access
   if (accounts.length === 0) {
     throw new Error('No Google accounts connected');
   }
-  const target = accountEmail
-    ? accounts.find(a => a.email.toLowerCase() === accountEmail.toLowerCase()) || accounts[0]
+  const requestedEmail = accountEmail?.trim();
+  const normalizedRequested = requestedEmail?.toLowerCase();
+  const target = normalizedRequested
+    ? accounts.find(a => a.email.toLowerCase() === normalizedRequested)
     : accounts[0];
+  if (!target) {
+    throw new GmailAccountNotConnectedError(requestedEmail!);
+  }
   const accessToken = await getFreshAccessToken(target.refreshToken);
   return { accessToken, email: target.email };
 }
@@ -747,7 +762,7 @@ export interface EmailDetail {
 
 export async function fetchEmailDetail(rawId: string, accountEmail?: string): Promise<EmailDetail> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
-  const { accessToken, email } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+  const { accessToken, email } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}?format=full`, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -806,7 +821,7 @@ export async function fetchEmailAttachment(
   accountEmail?: string
 ): Promise<Buffer> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawMessageId);
-  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
 
   const res = await fetch(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/attachments/${encodeURIComponent(attachmentId)}`,
@@ -834,7 +849,7 @@ export async function modifyEmailLabels(
   removeLabelIds: string[]
 ): Promise<boolean> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
-  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/modify`, {
     method: 'POST',
@@ -855,7 +870,7 @@ export async function modifyEmailLabels(
 
 export async function trashEmail(rawId: string, accountEmail?: string): Promise<boolean> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
-  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/trash`, {
     method: 'POST',
@@ -874,7 +889,7 @@ export async function trashEmail(rawId: string, accountEmail?: string): Promise<
 
 export async function untrashEmail(rawId: string, accountEmail?: string): Promise<boolean> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
-  const { accessToken } = await getAccessTokenForAccount(accountEmail || inferredAccount);
+  const { accessToken } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}/untrash`, {
     method: 'POST',
@@ -928,7 +943,8 @@ export async function replyToEmail(params: {
   const safeSubject = sanitizeMimeHeaderValue(params.subject) || '(No Subject)';
   const safeInReplyTo = params.inReplyTo ? sanitizeMimeHeaderValue(params.inReplyTo) : '';
 
-  const { accessToken } = await getAccessTokenForAccount(params.accountEmail);
+  const { cleanId: cleanThreadId, inferredAccount } = stripAccountPrefix(params.threadId);
+  const { accessToken } = await getAccessTokenForAccount(params.accountEmail?.trim() || inferredAccount);
   const replySubject = /^re:/i.test(safeSubject) ? safeSubject : `Re: ${safeSubject}`;
 
   const lines = [
@@ -956,7 +972,7 @@ export async function replyToEmail(params: {
     signal: AbortSignal.timeout(GMAIL_API_TIMEOUT_MS),
     body: JSON.stringify({
       raw: encodedMessage,
-      threadId: params.threadId,
+      threadId: cleanThreadId,
     }),
   });
 
@@ -1247,13 +1263,14 @@ export async function searchEmailsWithStatus(
     throw new Error('No Google accounts connected');
   }
 
-  const filterEmail = options.accountEmail?.trim().toLowerCase();
+  const requestedEmail = options.accountEmail?.trim();
+  const filterEmail = requestedEmail?.toLowerCase();
   const targetAccounts = filterEmail
     ? allAccounts.filter(a => a.email.toLowerCase() === filterEmail)
     : allAccounts;
 
   if (targetAccounts.length === 0) {
-    throw new Error(`Google account "${options.accountEmail}" is not connected`);
+    throw new GmailAccountNotConnectedError(requestedEmail || options.accountEmail || '');
   }
 
   const query = (options.query ?? '').trim();

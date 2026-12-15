@@ -1,5 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchEmailDetail, modifyEmailLabels, replyToEmail, trashEmail, untrashEmail } from '@/lib/gmail';
+import {
+  fetchEmailDetail,
+  GmailAccountNotConnectedError,
+  modifyEmailLabels,
+  replyToEmail,
+  stripAccountPrefix,
+  trashEmail,
+  untrashEmail,
+} from '@/lib/gmail';
 import { callGemini } from '@/lib/gemini';
 
 export const dynamic = 'force-dynamic';
@@ -17,7 +25,8 @@ export async function GET(req: NextRequest) {
     const detail = await fetchEmailDetail(id, account);
     return NextResponse.json({ success: true, detail });
   } catch (err: any) {
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    const status = err instanceof GmailAccountNotConnectedError ? 404 : 500;
+    return NextResponse.json({ success: false, error: err.message }, { status });
   }
 }
 
@@ -25,28 +34,30 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { action, id, accountEmail, threadId, to, subject, replyBody, inReplyTo, emailBody, senderName } = body || {};
+    const normalizedAccountEmail =
+      typeof accountEmail === 'string' ? accountEmail.trim() || undefined : undefined;
 
     if (action === 'markRead') {
       if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
-      await modifyEmailLabels(id, accountEmail, ['UNREAD']);
+      await modifyEmailLabels(id, normalizedAccountEmail, ['UNREAD']);
       return NextResponse.json({ success: true });
     }
 
     if (action === 'archive') {
       if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
-      await modifyEmailLabels(id, accountEmail, ['UNREAD', 'INBOX']);
+      await modifyEmailLabels(id, normalizedAccountEmail, ['UNREAD', 'INBOX']);
       return NextResponse.json({ success: true });
     }
 
     if (action === 'trash') {
       if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
-      await trashEmail(id, accountEmail);
+      await trashEmail(id, normalizedAccountEmail);
       return NextResponse.json({ success: true });
     }
 
     if (action === 'untrash') {
       if (!id) return NextResponse.json({ success: false, error: 'Missing id' }, { status: 400 });
-      await untrashEmail(id, accountEmail);
+      await untrashEmail(id, normalizedAccountEmail);
       return NextResponse.json({ success: true });
     }
 
@@ -54,17 +65,19 @@ export async function POST(req: NextRequest) {
       if (!threadId || !to || !replyBody?.trim()) {
         return NextResponse.json({ success: false, error: 'Missing threadId, to, or replyBody' }, { status: 400 });
       }
+      const inferredFromId = typeof id === 'string' ? stripAccountPrefix(id).inferredAccount : undefined;
+      const replyAccountEmail = normalizedAccountEmail || inferredFromId;
       await replyToEmail({
         threadId,
         to,
         subject: subject || '(No Subject)',
         body: replyBody.trim(),
         inReplyTo,
-        accountEmail,
+        accountEmail: replyAccountEmail,
       });
       if (id) {
         try {
-          await modifyEmailLabels(id, accountEmail, ['UNREAD']);
+          await modifyEmailLabels(id, replyAccountEmail, ['UNREAD']);
         } catch {
           // Non-fatal if gmail.modify isn't granted yet
         }
@@ -89,6 +102,7 @@ Reply body:`;
 
     return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });
   } catch (err: any) {
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    const status = err instanceof GmailAccountNotConnectedError ? 404 : 500;
+    return NextResponse.json({ success: false, error: err.message }, { status });
   }
 }
