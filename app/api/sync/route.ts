@@ -39,12 +39,26 @@ export async function GET() {
     const emailPayload = emailsResult?.status === 'fulfilled' ? emailsResult.value : null;
     const emails = emailPayload ? emailPayload.threads : [];
     const failedAccounts = emailPayload ? emailPayload.failedAccounts : [];
-    const gmailAccounts = gmailBundle ? gmailBundle.accounts.map(a => a.email) : [];
+    const totalGmailAccounts = emailPayload
+      ? emailPayload.totalAccounts
+      : gmailBundle
+      ? gmailBundle.accounts.length
+      : 0;
+    const gmailAccounts = gmailBundle ? gmailBundle.accounts.map(a => a.email) : undefined;
     const emailSendReady = sendScopeResult?.status === 'fulfilled' ? sendScopeResult.value : false;
     const allGmailAccountsFailed =
       gmailBundleResult.status === 'rejected' ||
       emailsResult?.status === 'rejected' ||
-      (gmailAccounts.length > 0 && emails.length === 0 && failedAccounts.length >= gmailAccounts.length);
+      (totalGmailAccounts > 0 && failedAccounts.length >= totalGmailAccounts);
+    const hasGmailFailures =
+      gmailBundleResult.status === 'rejected' ||
+      emailsResult?.status === 'rejected' ||
+      failedAccounts.length > 0;
+    const isPartialGmailFailure =
+      gmailBundleResult.status === 'fulfilled' &&
+      emailsResult?.status === 'fulfilled' &&
+      failedAccounts.length > 0 &&
+      !allGmailAccountsFailed;
 
     const health = {
       appleCalendar: {
@@ -68,18 +82,21 @@ export async function GET() {
             : undefined,
       },
       gmail: {
-        status: allGmailAccountsFailed ? 'ERROR' : 'OK',
+        status: hasGmailFailures ? 'ERROR' : 'OK',
         message:
           gmailBundleResult.status === 'rejected'
             ? gmailBundleResult.reason?.message
             : emailsResult?.status === 'rejected'
             ? emailsResult.reason?.message
-            : allGmailAccountsFailed && failedAccounts.length > 0
-            ? failedAccounts.map(f => `${f.email}: ${f.error}`).join('; ')
+            : failedAccounts.length > 0
+            ? allGmailAccountsFailed
+              ? `All ${totalGmailAccounts} Gmail account${totalGmailAccounts === 1 ? '' : 's'} failed to sync: ${failedAccounts.map(f => `${f.email}: ${f.error}`).join('; ')}`
+              : `${failedAccounts.length} of ${totalGmailAccounts} Gmail accounts failed to sync: ${failedAccounts.map(f => `${f.email}: ${f.error}`).join('; ')}`
             : undefined,
         accounts: gmailAccounts,
         emailSendReady,
         failedAccounts: failedAccounts.length > 0 ? failedAccounts : undefined,
+        partial: isPartialGmailFailure ? true : undefined,
       },
       lastSync: new Date().toISOString(),
     };

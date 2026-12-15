@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders } from '@/lib/caldav';
-import { fetchRecentEmails, sendBriefingEmail } from '@/lib/gmail';
+import { fetchRecentEmailsWithStatus, sendBriefingEmail } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, logSyncAudit } from '@/lib/db';
 import { COOKIE_NAME, timingSafeStringEqual, verifySessionToken } from '@/lib/auth';
@@ -45,7 +45,7 @@ async function runCronBriefing(): Promise<NextResponse> {
     const [eventsResult, remindersResult, emailsResult] = await Promise.allSettled([
       fetchLiveCalendarEventsWithStatus(14, 60),
       fetchLiveReminders(),
-      fetchRecentEmails(10),
+      fetchRecentEmailsWithStatus(10),
     ]);
 
     const calendarPayload = eventsResult.status === 'fulfilled' ? eventsResult.value : null;
@@ -66,13 +66,30 @@ async function runCronBriefing(): Promise<NextResponse> {
 
     const remindersUnavailable = remindersResult.status === 'rejected';
     const reminders = remindersResult.status === 'fulfilled' ? remindersResult.value : [];
-    const emails = emailsResult.status === 'fulfilled' ? emailsResult.value : [];
+
+    const emailPayload = emailsResult.status === 'fulfilled' ? emailsResult.value : null;
+    const emails = emailPayload ? emailPayload.threads : [];
+    const failedGmailAccounts = emailPayload ? emailPayload.failedAccounts : [];
+    const totalGmailAccounts = emailPayload ? emailPayload.totalAccounts : 0;
+    const gmailUnavailable =
+      emailsResult.status === 'rejected' ||
+      (totalGmailAccounts > 0 && failedGmailAccounts.length >= totalGmailAccounts);
+
+    if (emailsResult.status === 'rejected') {
+      console.warn('[CRON] Gmail sync failed:', emailsResult.reason?.message || emailsResult.reason);
+    } else if (failedGmailAccounts.length > 0) {
+      console.warn(
+        `[CRON] Gmail sync ${gmailUnavailable ? 'failed' : 'partially failed'} (${failedGmailAccounts.length}/${totalGmailAccounts}): ${failedGmailAccounts.map(f => `${f.email}: ${f.error}`).join('; ')}`
+      );
+    }
 
     // 3. Synthesize executive briefing with Gemini AI
     const briefing = await generateDailyBriefing(events, reminders, emails, undefined, {
       remindersUnavailable,
       calendarUnavailable,
       failedCalendars: failedCalendars.map(f => f.name),
+      gmailUnavailable,
+      failedGmailAccounts: failedGmailAccounts.map(f => f.email),
     });
 
     // 4. Persist to Supabase PostgreSQL
@@ -101,6 +118,8 @@ async function runCronBriefing(): Promise<NextResponse> {
       calendarUnavailable: calendarUnavailable || undefined,
       remindersCount: reminders.length,
       emailsCount: emails.length,
+      failedGmailAccounts: failedGmailAccounts.length > 0 ? failedGmailAccounts : undefined,
+      gmailUnavailable: gmailUnavailable || undefined,
       emailDispatched,
       emailError,
     });
@@ -116,6 +135,7 @@ async function runCronBriefing(): Promise<NextResponse> {
       emailDispatched,
       emailError,
       ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
+      ...(failedGmailAccounts.length > 0 ? { failedGmailAccounts } : {}),
     });
   } catch (err: any) {
     console.error('[CRON ERROR]', err);

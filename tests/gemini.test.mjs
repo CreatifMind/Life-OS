@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (context.parentURL?.endsWith('/lib/gemini.ts') && specifier === './types') {
+    if (context.parentURL?.includes('/lib/gemini.ts') && specifier === './types') {
       return { url: 'test-stub://types', shortCircuit: true };
     }
     return nextResolve(specifier, context);
@@ -137,4 +137,108 @@ test('backup daily briefing assigns sequential ranks across all three sources or
   );
 
   assert.deepEqual(emptyBriefing.topPriorities, []);
+  assert.equal(emptyBriefing.emailHighlights, 'All priority inboxes are currently clear.');
+  assert.deepEqual(emptyBriefing.warningsOrOverdue, []);
+});
+
+test('backup daily briefing flags Gmail total and partial outages instead of reporting clear inbox', async () => {
+  const totalOutage = await generateDailyBriefing([], [], [], 'Asia/Kuala_Lumpur', {
+    gmailUnavailable: true,
+    failedGmailAccounts: ['work@example.com'],
+  });
+  assert.doesNotMatch(totalOutage.emailHighlights, /clear|inbox zero/i);
+  assert.match(totalOutage.emailHighlights, /Gmail sync failed.*work@example\.com/i);
+  assert.ok(
+    totalOutage.warningsOrOverdue.some(w => /Gmail sync failed.*work@example\.com/i.test(w)),
+    'warningsOrOverdue should flag Gmail sync failure'
+  );
+
+  const partialOutageEmpty = await generateDailyBriefing([], [], [], 'Asia/Kuala_Lumpur', {
+    gmailUnavailable: false,
+    failedGmailAccounts: ['work@example.com'],
+  });
+  assert.doesNotMatch(partialOutageEmpty.emailHighlights, /clear|inbox zero/i);
+  assert.match(partialOutageEmpty.emailHighlights, /Gmail sync incomplete.*work@example\.com/i);
+  assert.ok(
+    partialOutageEmpty.warningsOrOverdue.some(w => /Gmail partial sync failure.*work@example\.com/i.test(w)),
+    'warningsOrOverdue should flag partial Gmail sync failure'
+  );
+
+  const cachedDuringOutage = await generateDailyBriefing([], [], [makeEmail('Client Proposal')], 'Asia/Kuala_Lumpur', {
+    gmailUnavailable: true,
+  });
+  assert.match(cachedDuringOutage.emailHighlights, /1 unread thread\(s\) shown.*Gmail sync issue/i);
+  assert.ok(
+    cachedDuringOutage.warningsOrOverdue.some(w => /Gmail sync failed/i.test(w)),
+    'warningsOrOverdue should flag Gmail outage even when cached emails are shown'
+  );
+});
+
+test('Gemini briefing prompt warns on Gmail total and partial sync outages instead of claiming no unread emails', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  const origFetch = globalThis.fetch;
+  const capturedPrompts = [];
+
+  try {
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    const { generateDailyBriefing: generateWithKey } = await import('../lib/gemini.ts?prompt-check=1');
+
+    globalThis.fetch = async (_url, init) => {
+      const parsedBody = JSON.parse(String(init?.body || '{}'));
+      const promptText = parsedBody?.contents?.[0]?.parts?.[0]?.text || '';
+      capturedPrompts.push(promptText);
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      headline: 'Gmail sync issue requires attention.',
+                      topPriorities: [],
+                      agendaSummary: '• Open day',
+                      emailHighlights: '• Gmail sync failed — reconnect account',
+                      warningsOrOverdue: ['Gmail sync failed'],
+                      suggestedPreparation: 'Reconnect Gmail to check unread messages.',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    await generateWithKey([], [], [], 'Asia/Kuala_Lumpur', {
+      gmailUnavailable: true,
+      failedGmailAccounts: ['work@example.com'],
+    });
+    assert.match(capturedPrompts[0], /Gmail temporarily unavailable due to a sync failure \(work@example\.com\)/);
+    assert.doesNotMatch(capturedPrompts[0], /\(No unread priority emails\)/);
+
+    await generateWithKey([], [], [], 'Asia/Kuala_Lumpur', {
+      gmailUnavailable: false,
+      failedGmailAccounts: ['work@example.com'],
+    });
+    assert.match(capturedPrompts[1], /Partial Gmail sync warning: failed to refresh work@example\.com/);
+    assert.doesNotMatch(capturedPrompts[1], /\(No unread priority emails\)/);
+
+    await generateWithKey([], [], [makeEmail('Invoice')], 'Asia/Kuala_Lumpur', {
+      gmailUnavailable: true,
+      failedGmailAccounts: ['work@example.com'],
+    });
+    assert.match(capturedPrompts[2], /Gmail sync failure warning: failed to refresh Gmail \(work@example\.com\)/);
+    assert.match(capturedPrompts[2], /previously synced and may be outdated/);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevKey;
+    }
+  }
 });

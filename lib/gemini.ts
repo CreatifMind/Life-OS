@@ -206,6 +206,8 @@ export async function generateDailyBriefing(
     remindersUnavailable?: boolean;
     calendarUnavailable?: boolean;
     failedCalendars?: string[];
+    gmailUnavailable?: boolean;
+    failedGmailAccounts?: string[];
   }
 ): Promise<DailyBriefing> {
   const now = new Date();
@@ -383,6 +385,23 @@ export async function generateDailyBriefing(
     return `- "${r.title}" (List: ${r.listName}) ${statusTag}`;
   });
 
+  const failedGmailList = (options?.failedGmailAccounts || [])
+    .map(a => a.trim())
+    .filter(Boolean);
+  const formattedEmails = emails.map(
+    m =>
+      `- From: "${m.senderName}" <${m.senderEmail}> | Subject: "${m.subject}" | Snippet: "${m.snippet}"`
+  );
+  const emailSectionText = options?.gmailUnavailable
+    ? formattedEmails.length === 0
+      ? `(Gmail temporarily unavailable due to a sync failure${failedGmailList.length > 0 ? ` (${failedGmailList.join(', ')})` : ''} — flag this Gmail sync issue in emailHighlights and warningsOrOverdue, and do NOT state that the inbox is clear or at Inbox Zero)`
+      : `[Gmail sync failure warning: failed to refresh Gmail${failedGmailList.length > 0 ? ` (${failedGmailList.join(', ')})` : ''}; the emails below are previously synced and may be outdated — flag this Gmail sync issue in emailHighlights and warningsOrOverdue, and do NOT claim the inbox is fully up to date or clear]\n${formattedEmails.join('\n')}`
+    : failedGmailList.length > 0
+    ? `[Partial Gmail sync warning: failed to refresh ${failedGmailList.join(', ')}; unread emails from those account(s) may be missing or outdated — flag this Gmail sync issue in emailHighlights and warningsOrOverdue, and do NOT state that all inboxes are clear or at Inbox Zero]\n${formattedEmails.length === 0 ? '(No unread priority emails from the remaining synced accounts)' : formattedEmails.join('\n')}`
+    : formattedEmails.length === 0
+    ? '(No unread priority emails)'
+    : formattedEmails.join('\n');
+
   const prompt = `
 You are the executive intelligence core of Life OS for user ${USER_NAME}.
 Current real-world time: ${currentDateLocal}, ${currentTimeLocal} (${activeTimeZone}).
@@ -396,9 +415,9 @@ CRITICAL TEMPORAL ACCURACY RULES:
    - NEVER generate warnings, urgent alerts, or "starting in X minutes" notifications for completed/past events.
    - NEVER assign an event marked PAST / COMPLETED as a Top Priority to execute now.
 3. Attention / Warnings Banner ("warningsOrOverdue"):
-   - ONLY include real imminent events (starting in less than 60 minutes), reminders explicitly tagged [STATUS: OVERDUE ...], or urgent high-stakes unread emails.
+   - ONLY include real imminent events (starting in less than 60 minutes), reminders explicitly tagged [STATUS: OVERDUE ...], urgent high-stakes unread emails, or active integration sync failures noted below.
    - NEVER mark a reminder as overdue if it is tagged [STATUS: DUE TODAY at ... - NOT OVERDUE YET] or [STATUS: UPCOMING ...].
-   - If there are no overdue tasks, imminent events, or urgent emails, return an EMPTY ARRAY: "warningsOrOverdue": [].
+   - If there are no overdue tasks, imminent events, urgent emails, or sync failures, return an EMPTY ARRAY: "warningsOrOverdue": [].
 4. Top 3 Priorities:
    - Rank only actionable items: upcoming events/meetings, active reminders/tasks, or priority emails requiring replies.
    - If today has no remaining upcoming meetings, focus on tomorrow / upcoming multi-day commitments, active reminders, or priority emails.
@@ -425,7 +444,7 @@ ${
 }
 
 3. PRIORITY EMAILS:
-${emails.length === 0 ? '(No unread priority emails)' : emails.map(m => `- From: "${m.senderName}" <${m.senderEmail}> | Subject: "${m.subject}" | Snippet: "${m.snippet}"`).join('\n')}
+${emailSectionText}
 ===========================================================
 
 Respond strictly in valid JSON matching this schema (BE ULTRA-CONCISE — zero filler words, short scannable phrases only):
@@ -512,6 +531,20 @@ Respond strictly in valid JSON matching this schema (BE ULTRA-CONCISE — zero f
       ...priority,
     }));
 
+    const hasGmailSyncIssue = Boolean(options?.gmailUnavailable || failedGmailList.length > 0);
+    const fallbackWarnings: string[] = [];
+    if (options?.gmailUnavailable) {
+      fallbackWarnings.push(
+        failedGmailList.length > 0
+          ? `Gmail sync failed (${failedGmailList.join(', ')}) — inbox status may be incomplete.`
+          : 'Gmail sync failed — inbox status is unavailable.'
+      );
+    } else if (failedGmailList.length > 0) {
+      fallbackWarnings.push(
+        `Gmail partial sync failure (${failedGmailList.join(', ')}) — inbox status may be incomplete.`
+      );
+    }
+
     return {
       id: `briefing-${Date.now()}`,
       briefingDate: todayStr,
@@ -524,9 +557,21 @@ Respond strictly in valid JSON matching this schema (BE ULTRA-CONCISE — zero f
         ? 'Calendar sync is temporarily unavailable.'
         : 'Your schedule is clear with open focus blocks.',
       emailHighlights: emails.length > 0
-        ? `${emails.length} unread thread(s) in inbox.`
+        ? hasGmailSyncIssue
+          ? `${emails.length} unread thread(s) shown (Gmail sync issue: ${
+              failedGmailList.length > 0
+                ? `failed to refresh ${failedGmailList.join(', ')}`
+                : 'unable to refresh'
+            }).`
+          : `${emails.length} unread thread(s) in inbox.`
+        : options?.gmailUnavailable
+        ? failedGmailList.length > 0
+          ? `Gmail sync failed for ${failedGmailList.join(', ')}.`
+          : 'Gmail sync is temporarily unavailable.'
+        : failedGmailList.length > 0
+        ? `Gmail sync incomplete — failed to refresh ${failedGmailList.join(', ')}.`
         : 'All priority inboxes are currently clear.',
-      warningsOrOverdue: [],
+      warningsOrOverdue: fallbackWarnings,
       suggestedPreparation: upcomingEvents.length > 0
         ? `Prepare notes for ${upcomingEvents[0].title}.`
         : 'Review priority tasks and prepare for tomorrow.',

@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { Mail, CheckSquare, Inbox, Plus, X, Check, Trash2 } from 'lucide-react';
-import { EmailThread } from '@/lib/types';
+import { EmailThread, SyncHealthStatus } from '@/lib/types';
 
 interface GmailTriageWidgetProps {
   emails: EmailThread[];
@@ -12,13 +12,7 @@ interface GmailTriageWidgetProps {
   onMarkRead?: (email: EmailThread) => void;
   onTrash?: (email: EmailThread) => void;
   onDisconnectAccount?: (email: string) => void;
-  health?: {
-    status: string;
-    message?: string;
-    accounts?: string[];
-    emailSendReady?: boolean;
-    failedAccounts?: Array<{ email: string; error: string }>;
-  };
+  health?: SyncHealthStatus['gmail'];
 }
 
 function shortAccountLabel(email: string): string {
@@ -55,10 +49,16 @@ export function GmailTriageWidget({
   const [selectedAccount, setSelectedAccount] = useState<string>('all');
   const [confirmDisconnect, setConfirmDisconnect] = useState<string | null>(null);
   const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
-  const isError = health?.status === 'ERROR';
   const accounts = useMemo(() => health?.accounts || [], [health?.accounts]);
   const failedAccounts = health?.failedAccounts || [];
   const failedEmailSet = new Set(failedAccounts.map(f => f.email.toLowerCase()));
+  const isError = health?.status === 'ERROR';
+  const isPartialError =
+    failedAccounts.length > 0 &&
+    (Boolean(health?.partial) ||
+      !isError ||
+      (accounts.length > 0 && failedAccounts.length < accounts.length));
+  const isTotalError = isError && !isPartialError;
 
   useEffect(() => {
     if (!confirmDisconnect) return;
@@ -202,13 +202,38 @@ export function GmailTriageWidget({
         </div>
       )}
 
-      {!isError && failedAccounts.map(failed => (
+      {isTotalError && emails.length > 0 && (
+        <div
+          role="alert"
+          className="mb-2.5 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-between gap-2"
+          title={health?.message}
+        >
+          <div className="min-w-0 text-[11px] text-amber-300 leading-snug">
+            <p className="font-medium">Gmail sync failed — showing last synced emails.</p>
+            {health?.message && (
+              <p className="text-amber-200/75 truncate mt-0.5">{health.message}</p>
+            )}
+          </div>
+          <a
+            href={
+              failedAccounts.length === 1
+                ? `/api/auth/google/url?login_hint=${encodeURIComponent(failedAccounts[0].email)}`
+                : '/api/auth/google/url'
+            }
+            className="shrink-0 px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[10px] font-medium transition-colors"
+          >
+            Reconnect
+          </a>
+        </div>
+      )}
+
+      {isPartialError && failedAccounts.map(failed => (
         <div
           key={failed.email}
           className="mb-2.5 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-between gap-2"
         >
           <span className="text-[11px] text-amber-300 truncate" title={failed.error}>
-            <span className="font-semibold">{shortAccountLabel(failed.email)}</span> ({failed.email}) expired or disconnected.
+            <span className="font-semibold">{shortAccountLabel(failed.email)}</span> ({failed.email}) failed to sync — showing last synced emails.
           </span>
           <a
             href={`/api/auth/google/url?login_hint=${encodeURIComponent(failed.email)}`}
@@ -219,7 +244,7 @@ export function GmailTriageWidget({
         </div>
       ))}
 
-      {health?.status === 'OK' && health?.emailSendReady === false && (
+      {!isTotalError && health?.emailSendReady === false && (
         <div className="mb-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-between gap-2">
           <span className="text-[11px] text-amber-300">
             8 AM briefing email needs <span className="font-mono">gmail.send</span> permission.
@@ -238,14 +263,14 @@ export function GmailTriageWidget({
           <div className="h-14 bg-zinc-900/80 rounded-lg" />
           <div className="h-14 bg-zinc-900/80 rounded-lg" />
         </div>
-      ) : isError ? (
+      ) : isTotalError && emails.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center py-6 px-3 text-center">
           <div className="w-9 h-9 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-3">
             <Mail className="w-4 h-4" />
           </div>
           <h4 className="text-xs font-medium text-white mb-1">Gmail Permission Required</h4>
           <p className="text-[11px] text-zinc-500 max-w-[240px] mb-4 leading-relaxed">
-            Reconnect your Google account to grant Primary inbox access.
+            {health?.message || 'Reconnect your Google account to grant Primary inbox access.'}
           </p>
           <a
             href="/api/auth/google/url"
@@ -270,6 +295,16 @@ export function GmailTriageWidget({
             >
               Reconnect {shortAccountLabel(effectiveSelectedAccount)}
             </a>
+          </div>
+        ) : isTotalError || isPartialError ? (
+          <div className="flex-1 flex flex-col items-center justify-center py-8 px-3 text-center">
+            <div className="w-9 h-9 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 mb-2.5">
+              <Mail className="w-4 h-4" />
+            </div>
+            <p className="text-xs font-medium text-white mb-1">Gmail Sync Incomplete</p>
+            <p className="text-[11px] text-zinc-500 max-w-[230px] leading-relaxed">
+              No unread emails from synced accounts; failed account(s) could not be checked.
+            </p>
           </div>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center py-10 text-center">
