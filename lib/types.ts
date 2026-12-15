@@ -101,6 +101,7 @@ export interface SyncHealthStatus {
     accounts?: string[];
     emailSendReady?: boolean;
     failedAccounts?: Array<{ email: string; error: string }>;
+    partial?: boolean;
   };
   aiEngine: { status: 'OK' | 'ERROR' | 'PENDING'; lastSync?: string; message?: string };
 }

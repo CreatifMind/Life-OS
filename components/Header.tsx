@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { SyncHealthStatus } from '@/lib/types';
-import { getClientTimeZoneInfo } from '@/lib/client';
+import { getClientTimeZoneInfo, getHeaderSyncStatus } from '@/lib/client';
 
 interface HeaderProps {
   onRefresh: () => Promise<void>;
@@ -48,21 +48,7 @@ export function Header({ onRefresh, isSyncing, health, userName }: HeaderProps) 
     return () => clearInterval(interval);
   }, []);
 
-  const hasError =
-    health &&
-    (health.appleCalendar.status === 'ERROR' ||
-      health.appleReminders.status === 'ERROR' ||
-      health.gmail.status === 'ERROR');
-
-  const statusTooltip = hasError
-    ? [
-        health?.appleCalendar.status === 'ERROR' ? `Calendar: ${health.appleCalendar.message || 'Error'}` : null,
-        health?.appleReminders.status === 'ERROR' ? `Reminders: ${health.appleReminders.message || 'Error'}` : null,
-        health?.gmail.status === 'ERROR' ? `Gmail: ${health.gmail.message || 'Error'}` : null,
-      ]
-        .filter(Boolean)
-        .join(' • ')
-    : 'All integrations connected';
+  const { hasError, statusTooltip } = getHeaderSyncStatus(health);
 
   return (
     <header className="border-b border-zinc-800/60 bg-[#0A0A0C]/85 backdrop-blur-md sticky top-0 z-30 px-4 md:px-8 py-3 flex flex-wrap items-center justify-between gap-3">

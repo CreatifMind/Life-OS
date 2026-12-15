@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders, FailedCalendar } from '@/lib/caldav';
-import { fetchRecentEmails } from '@/lib/gmail';
+import { fetchLiveCalendarEventsWithStatus, fetchLiveReminders, type FailedCalendar } from '@/lib/caldav';
+import { fetchRecentEmailsWithStatus, type FailedGmailAccount } from '@/lib/gmail';
 import { generateDailyBriefing } from '@/lib/gemini';
 import { saveBriefingToDb, getLatestBriefingFromDb } from '@/lib/db';
 import { CalendarEvent, EmailThread, ReminderTask } from '@/lib/types';
@@ -14,10 +14,22 @@ async function generateAndPersistBriefing(body?: any) {
   const hasClientEmails = Array.isArray(body?.emails);
   const clientRemindersSyncFailed = Boolean(body?.remindersSyncFailed);
   const clientCalendarSyncFailed = Boolean(body?.calendarSyncFailed);
+  const clientGmailSyncFailed = Boolean(body?.gmailSyncFailed);
   const clientFailedCalendars: FailedCalendar[] = Array.isArray(body?.failedCalendars)
     ? body.failedCalendars.filter(
         (f: any): f is FailedCalendar =>
           Boolean(f && typeof f.name === 'string' && typeof f.error === 'string')
+      )
+    : [];
+  const clientFailedGmailAccounts: FailedGmailAccount[] = Array.isArray(body?.failedGmailAccounts)
+    ? body.failedGmailAccounts.filter(
+        (f: unknown): f is FailedGmailAccount =>
+          Boolean(
+            f &&
+              typeof f === 'object' &&
+              typeof (f as Record<string, unknown>).email === 'string' &&
+              typeof (f as Record<string, unknown>).error === 'string'
+          )
       )
     : [];
 
@@ -27,6 +39,8 @@ async function generateAndPersistBriefing(body?: any) {
   let remindersUnavailable = clientRemindersSyncFailed && !hasClientReminders;
   let failedCalendars: FailedCalendar[] = clientFailedCalendars;
   let calendarUnavailable = clientCalendarSyncFailed && !hasClientEvents;
+  let failedGmailAccounts: FailedGmailAccount[] = clientFailedGmailAccounts;
+  let gmailUnavailable = clientGmailSyncFailed;
 
   const fetches: Array<Promise<void>> = [];
 
@@ -66,14 +80,25 @@ async function generateAndPersistBriefing(body?: any) {
     );
   }
 
-  if (!hasClientEmails) {
+  if (!hasClientEmails && !clientGmailSyncFailed) {
     fetches.push(
-      fetchRecentEmails(10)
-        .then(val => {
-          emails = val;
+      fetchRecentEmailsWithStatus(10)
+        .then(result => {
+          emails = result.threads;
+          failedGmailAccounts = result.failedAccounts;
+          if (result.failedAccounts.length > 0) {
+            const allFailed =
+              result.totalAccounts > 0 && result.failedAccounts.length >= result.totalAccounts;
+            gmailUnavailable = allFailed;
+            console.warn(
+              `[Briefing] Gmail sync ${allFailed ? 'failed' : 'partially failed'} (${result.failedAccounts.length}/${result.totalAccounts}): ${result.failedAccounts.map(f => `${f.email}: ${f.error}`).join('; ')}`
+            );
+          }
         })
-        .catch(() => {
+        .catch(err => {
+          console.warn('[Briefing] Gmail sync failed:', err?.message || err);
           emails = [];
+          gmailUnavailable = true;
         })
     );
   }
@@ -86,6 +111,8 @@ async function generateAndPersistBriefing(body?: any) {
     remindersUnavailable,
     calendarUnavailable,
     failedCalendars: failedCalendars.map(f => f.name),
+    gmailUnavailable,
+    failedGmailAccounts: failedGmailAccounts.map(f => f.email),
   });
   await saveBriefingToDb(briefing);
 
@@ -93,6 +120,7 @@ async function generateAndPersistBriefing(body?: any) {
     success: true,
     briefing,
     ...(failedCalendars.length > 0 ? { failedCalendars } : {}),
+    ...(failedGmailAccounts.length > 0 ? { failedGmailAccounts } : {}),
   });
 }
 

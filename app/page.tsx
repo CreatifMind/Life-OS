@@ -18,6 +18,7 @@ import {
   getClientTimeZoneInfo,
   getUpcomingEventIds,
   mergeCalendarEventsOnSync,
+  mergeEmailsOnSync,
   mergeRemindersOnSync,
   safeFetchJson,
 } from '@/lib/client';
@@ -83,9 +84,14 @@ export default function DashboardPage() {
           json.data.reminders || [],
           json.data.health?.appleReminders
         );
+        const nextEmails = mergeEmailsOnSync(
+          latestDataRef.current.emails,
+          json.data.emails || [],
+          json.data.health?.gmail
+        );
         setEvents(nextEvents);
         setReminders(nextReminders);
-        setEmails(json.data.emails || []);
+        setEmails(nextEmails);
         setHealth(json.data.health);
         const nowIso = json.data.health?.lastSync || new Date().toISOString();
         setLastSyncTime(nowIso);
@@ -120,7 +126,8 @@ export default function DashboardPage() {
             payload,
             timeZone,
             latestHealthRef.current?.appleReminders,
-            latestHealthRef.current?.appleCalendar
+            latestHealthRef.current?.appleCalendar,
+            latestHealthRef.current?.gmail
           )
         : {
             timeZone,
@@ -132,6 +139,15 @@ export default function DashboardPage() {
                   calendarSyncFailed: true,
                   ...(latestHealthRef.current.appleCalendar.failedCalendars?.length
                     ? { failedCalendars: latestHealthRef.current.appleCalendar.failedCalendars }
+                    : {}),
+                }
+              : {}),
+            ...(latestHealthRef.current?.gmail?.status === 'ERROR' ||
+            latestHealthRef.current?.gmail?.failedAccounts?.length
+              ? {
+                  ...(!latestHealthRef.current.gmail.partial ? { gmailSyncFailed: true } : {}),
+                  ...(latestHealthRef.current.gmail.failedAccounts?.length
+                    ? { failedGmailAccounts: latestHealthRef.current.gmail.failedAccounts }
                     : {}),
                 }
               : {}),
@@ -177,7 +193,11 @@ export default function DashboardPage() {
         json.data?.reminders || [],
         json.data?.health?.appleReminders
       );
-      const nextEmails = json.data?.emails || [];
+      const nextEmails = mergeEmailsOnSync(
+        latestDataRef.current.emails,
+        json.data?.emails || [],
+        json.data?.health?.gmail
+      );
 
       if (json.data) {
         setEvents(nextEvents);
@@ -193,7 +213,8 @@ export default function DashboardPage() {
         { events: nextEvents, reminders: nextReminders, emails: nextEmails },
         timeZone,
         json.data?.health?.appleReminders,
-        json.data?.health?.appleCalendar
+        json.data?.health?.appleCalendar,
+        json.data?.health?.gmail
       );
       const briefingJson = await safeFetchJson('/api/briefing/generate', {
         method: 'POST',

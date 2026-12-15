@@ -251,23 +251,151 @@ export function mergeRemindersOnSync(
   return previousReminders.length > 0 ? previousReminders : incomingReminders;
 }
 
+function sortEmailsByReceivedDesc(emails: EmailThread[]): EmailThread[] {
+  return [...emails].sort((a, b) => {
+    const timeA = new Date(a.receivedAt).getTime();
+    const timeB = new Date(b.receivedAt).getTime();
+    return (Number.isNaN(timeB) ? 0 : timeB) - (Number.isNaN(timeA) ? 0 : timeA);
+  });
+}
+
+function getEmailAccountKey(email: EmailThread): string {
+  if (email.accountEmail) {
+    return email.accountEmail.trim().toLowerCase();
+  }
+  const idx = email.id.indexOf(':');
+  if (idx > 0 && email.id.slice(0, idx).includes('@')) {
+    return email.id.slice(0, idx).trim().toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Preserves previously loaded emails when Gmail sync fails completely or partially,
+ * instead of clearing the Inbox UI with an empty array.
+ */
+export function mergeEmailsOnSync(
+  previousEmails: EmailThread[],
+  incomingEmails: EmailThread[],
+  gmailHealth?: SyncHealthStatus['gmail']
+): EmailThread[] {
+  if (!gmailHealth) {
+    return incomingEmails;
+  }
+
+  const failedAccounts = gmailHealth.failedAccounts || [];
+  const hasError = gmailHealth.status === 'ERROR' || failedAccounts.length > 0;
+  if (!hasError) {
+    return incomingEmails;
+  }
+
+  // If Gmail explicitly reports zero connected accounts (e.g. user disconnected last account),
+  // do not preserve stale emails from disconnected accounts.
+  if (Array.isArray(gmailHealth.accounts) && gmailHealth.accounts.length === 0) {
+    return incomingEmails;
+  }
+
+  const connectedAccountSet = Array.isArray(gmailHealth.accounts)
+    ? new Set(gmailHealth.accounts.map(a => a.trim().toLowerCase()))
+    : null;
+
+  const isFromStillConnectedAccount = (email: EmailThread): boolean => {
+    if (!connectedAccountSet) return true;
+    const acc = getEmailAccountKey(email);
+    return acc ? connectedAccountSet.has(acc) : true;
+  };
+
+  const isPartial =
+    Boolean(gmailHealth.partial) ||
+    (failedAccounts.length > 0 &&
+      ((connectedAccountSet !== null && failedAccounts.length < connectedAccountSet.size) ||
+        incomingEmails.length > 0));
+
+  if (isPartial && failedAccounts.length > 0) {
+    const failedEmailSet = new Set(failedAccounts.map(a => a.email.trim().toLowerCase()));
+    const incomingIds = new Set(incomingEmails.map(e => e.id));
+    const preserved = previousEmails.filter(e => {
+      const acc = getEmailAccountKey(e);
+      return (
+        acc !== '' &&
+        failedEmailSet.has(acc) &&
+        isFromStillConnectedAccount(e) &&
+        !incomingIds.has(e.id)
+      );
+    });
+    return sortEmailsByReceivedDesc([...incomingEmails, ...preserved]);
+  }
+
+  const preserved = previousEmails.filter(isFromStillConnectedAccount);
+  return preserved.length > 0 ? preserved : incomingEmails;
+}
+
+/**
+ * Computes the header status indicator state and tooltip, including partial calendar/Gmail failures.
+ */
+export function getHeaderSyncStatus(health?: SyncHealthStatus): {
+  hasError: boolean;
+  statusTooltip: string;
+} {
+  if (!health) {
+    return { hasError: false, statusTooltip: 'All integrations connected' };
+  }
+
+  const failedCalendars = health.appleCalendar.failedCalendars || [];
+  const calendarFailed = health.appleCalendar.status === 'ERROR' || failedCalendars.length > 0;
+  const remindersFailed = health.appleReminders.status === 'ERROR';
+  const failedGmailAccounts = health.gmail.failedAccounts || [];
+  const gmailFailed = health.gmail.status === 'ERROR' || failedGmailAccounts.length > 0;
+
+  if (!calendarFailed && !remindersFailed && !gmailFailed) {
+    return { hasError: false, statusTooltip: 'All integrations connected' };
+  }
+
+  const calendarMessage = calendarFailed
+    ? health.appleCalendar.message ||
+      (failedCalendars.length > 0
+        ? failedCalendars.map(c => `${c.name}: ${c.error}`).join('; ')
+        : 'Error')
+    : null;
+
+  const gmailMessage = gmailFailed
+    ? health.gmail.message ||
+      (failedGmailAccounts.length > 0
+        ? failedGmailAccounts.map(f => `${f.email}: ${f.error}`).join('; ')
+        : 'Error')
+    : null;
+
+  const statusTooltip = [
+    calendarMessage ? `Calendar: ${calendarMessage}` : null,
+    remindersFailed ? `Reminders: ${health.appleReminders.message || 'Error'}` : null,
+    gmailMessage ? `Gmail: ${gmailMessage}` : null,
+  ]
+    .filter(Boolean)
+    .join(' • ');
+
+  return { hasError: true, statusTooltip };
+}
+
 /**
  * Builds the POST payload for /api/briefing/generate while avoiding sending an empty
- * events or reminders list when the corresponding sync failed.
+ * events, reminders, or emails list when the corresponding sync failed.
  */
 export function buildBriefingPayload(
   data: { events: CalendarEvent[]; reminders: ReminderTask[]; emails: EmailThread[] },
   timeZone: string,
   remindersHealth?: SyncHealthStatus['appleReminders'],
-  calendarHealth?: SyncHealthStatus['appleCalendar']
+  calendarHealth?: SyncHealthStatus['appleCalendar'],
+  gmailHealth?: SyncHealthStatus['gmail']
 ): {
   timeZone: string;
   events?: CalendarEvent[];
   reminders?: ReminderTask[];
-  emails: EmailThread[];
+  emails?: EmailThread[];
   remindersSyncFailed?: boolean;
   calendarSyncFailed?: boolean;
   failedCalendars?: Array<{ name: string; error: string; status?: number }>;
+  gmailSyncFailed?: boolean;
+  failedGmailAccounts?: Array<{ email: string; error: string }>;
 } {
   const remindersFailed = remindersHealth?.status === 'ERROR';
   const calendarFailed = calendarHealth?.status === 'ERROR';
@@ -276,17 +404,30 @@ export function buildBriefingPayload(
       ? calendarHealth.failedCalendars
       : undefined;
 
+  const failedGmailAccounts =
+    gmailHealth?.failedAccounts && gmailHealth.failedAccounts.length > 0
+      ? gmailHealth.failedAccounts
+      : undefined;
+  const gmailFailed = gmailHealth?.status === 'ERROR' || Boolean(failedGmailAccounts);
+  const gmailPartial =
+    Boolean(gmailHealth?.partial) ||
+    (Boolean(failedGmailAccounts) &&
+      (gmailHealth?.status !== 'ERROR' ||
+        (Array.isArray(gmailHealth?.accounts) &&
+          failedGmailAccounts!.length < gmailHealth!.accounts.length)));
+
   const payload: {
     timeZone: string;
     events?: CalendarEvent[];
     reminders?: ReminderTask[];
-    emails: EmailThread[];
+    emails?: EmailThread[];
     remindersSyncFailed?: boolean;
     calendarSyncFailed?: boolean;
     failedCalendars?: Array<{ name: string; error: string; status?: number }>;
+    gmailSyncFailed?: boolean;
+    failedGmailAccounts?: Array<{ email: string; error: string }>;
   } = {
     timeZone,
-    emails: data.emails,
   };
 
   if (!calendarFailed || calendarHealth?.partial || data.events.length > 0) {
@@ -302,6 +443,16 @@ export function buildBriefingPayload(
     payload.reminders = data.reminders;
   } else {
     payload.remindersSyncFailed = true;
+  }
+
+  if (!gmailFailed || gmailPartial || data.emails.length > 0) {
+    payload.emails = data.emails;
+  }
+  if (gmailFailed && !gmailPartial) {
+    payload.gmailSyncFailed = true;
+  }
+  if (failedGmailAccounts) {
+    payload.failedGmailAccounts = failedGmailAccounts;
   }
 
   return payload;

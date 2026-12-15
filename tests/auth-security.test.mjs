@@ -80,6 +80,9 @@ registerHooks({
             return [...globalThis.__testSavedAccounts];
           }
           export async function fetchRecentEmails() { return []; }
+          export async function fetchRecentEmailsWithStatus() {
+            return { threads: [], failedAccounts: [], totalAccounts: 0 };
+          }
           export async function sendBriefingEmail() {}
         `,
         shortCircuit: true,
