@@ -337,8 +337,11 @@ export function stripAccountPrefix(id: string): { cleanId: string; inferredAccou
   return { cleanId: id };
 }
 
-async function getAccessTokenForAccount(accountEmail?: string): Promise<{ accessToken: string; email: string }> {
-  const accounts = await getConnectedGoogleAccounts();
+async function getAccessTokenForAccount(
+  accountEmail?: string,
+  accountsOverride?: ConnectedGmailAccount[]
+): Promise<{ accessToken: string; email: string }> {
+  const accounts = accountsOverride ?? (await getConnectedGoogleAccounts());
   if (accounts.length === 0) {
     throw new Error('No Google accounts connected');
   }
@@ -760,9 +763,16 @@ export interface EmailDetail {
   snippet: string;
 }
 
-export async function fetchEmailDetail(rawId: string, accountEmail?: string): Promise<EmailDetail> {
+export async function fetchEmailDetail(
+  rawId: string,
+  accountEmail?: string,
+  accountsOverride?: ConnectedGmailAccount[]
+): Promise<EmailDetail> {
   const { cleanId, inferredAccount } = stripAccountPrefix(rawId);
-  const { accessToken, email } = await getAccessTokenForAccount(accountEmail?.trim() || inferredAccount);
+  const { accessToken, email } = await getAccessTokenForAccount(
+    accountEmail?.trim() || inferredAccount,
+    accountsOverride
+  );
 
   const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}?format=full`, {
     headers: { Authorization: `Bearer ${accessToken}` },

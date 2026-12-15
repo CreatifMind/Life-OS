@@ -29,8 +29,6 @@ function loadLocalEnv(): void {
   }
 }
 
-loadLocalEnv();
-
 function getFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) {
@@ -56,7 +54,7 @@ function printUsage(): void {
       "  accounts",
       "  gmail search --query <q> [--limit 50] [--account <email>] [--include-body]",
       "  gmail read <id> [--account <email>]",
-      "  gmail read-batch --ids <id1,id2,...> [--max-body-chars 2500]",
+      "  gmail read-batch --ids <id1,id2,...> [--account <email>] [--max-body-chars 2500]",
       "  calendar list [--days 14] [--past 7]",
       "  reminders list",
       "  briefing latest",
@@ -71,6 +69,101 @@ function printUsage(): void {
       "  rules add --rule <text>",
     ].join("\n")
   );
+}
+
+export interface ReadBatchOptions {
+  ids: string[];
+  accountEmail?: string;
+  maxBodyChars: number;
+}
+
+export interface ReadBatchResult {
+  emails: Array<Record<string, unknown>>;
+  failed: Array<{ id: string; error: string }>;
+  requested: number;
+}
+
+export function parseReadBatchArgs(args: string[]): ReadBatchOptions {
+  const rawIds = getFlag(args, "--ids") ?? "";
+  const ids = Array.from(
+    new Set(
+      rawIds
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 30);
+  if (ids.length === 0) {
+    throw new Error(
+      "Usage: gmail read-batch --ids <id1,id2,...> [--account <email>] [--max-body-chars 2500]"
+    );
+  }
+
+  const accountEmail = getFlag(args, "--account")?.trim() || undefined;
+  const maxCharsRaw = Number(getFlag(args, "--max-body-chars") ?? "2500");
+  const maxBodyChars = Number.isFinite(maxCharsRaw)
+    ? Math.max(200, Math.min(20000, Math.trunc(maxCharsRaw)))
+    : 2500;
+
+  return { ids, accountEmail, maxBodyChars };
+}
+
+export async function readEmailBatch(options: ReadBatchOptions): Promise<ReadBatchResult> {
+  const {
+    fetchEmailDetail,
+    getConnectedGoogleAccounts,
+    GmailAccountNotConnectedError,
+  } = await import("../lib/gmail");
+
+  const accounts = await getConnectedGoogleAccounts();
+  if (accounts.length === 0) {
+    throw new Error("No Google accounts connected");
+  }
+
+  const accountEmail = options.accountEmail?.trim() || undefined;
+  if (accountEmail) {
+    const normalizedAccount = accountEmail.toLowerCase();
+    const matchedAccount = accounts.find(
+      (a) => a.email.toLowerCase() === normalizedAccount
+    );
+    if (!matchedAccount) {
+      throw new GmailAccountNotConnectedError(accountEmail);
+    }
+  }
+
+  const { ids, maxBodyChars } = options;
+  const emails: Array<Record<string, unknown>> = [];
+  const failed: Array<{ id: string; error: string }> = [];
+  const BATCH_SIZE = 8;
+
+  for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+    const chunk = ids.slice(i, i + BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      chunk.map((id) => fetchEmailDetail(id, accountEmail, accounts))
+    );
+    settled.forEach((res, idx) => {
+      const reqId = chunk[idx];
+      if (res.status === "fulfilled") {
+        const { htmlBody: _ignoredHtml, body, ...restDetail } = res.value;
+        void _ignoredHtml;
+        const trimmedBody =
+          body.length > maxBodyChars
+            ? `${body.slice(0, maxBodyChars)}\n...(truncated)`
+            : body;
+        emails.push({ ...restDetail, body: trimmedBody });
+      } else {
+        failed.push({
+          id: reqId,
+          error:
+            res.reason instanceof Error
+              ? res.reason.message
+              : String(res.reason ?? "Failed to read message"),
+        });
+      }
+    });
+  }
+
+  return { emails, failed, requested: ids.length };
 }
 
 async function main(): Promise<void> {
@@ -147,58 +240,9 @@ async function main(): Promise<void> {
     }
 
     if (sub === "read-batch") {
-      const rawIds = getFlag(rest, "--ids") ?? "";
-      const ids = Array.from(
-        new Set(
-          rawIds
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        )
-      ).slice(0, 30);
-      if (ids.length === 0) {
-        throw new Error(
-          "Usage: gmail read-batch --ids <id1,id2,...> [--max-body-chars 2500]"
-        );
-      }
-
-      const maxCharsRaw = Number(getFlag(rest, "--max-body-chars") ?? "2500");
-      const maxBodyChars = Number.isFinite(maxCharsRaw)
-        ? Math.max(200, Math.min(20000, Math.trunc(maxCharsRaw)))
-        : 2500;
-
-      const emails: Array<Record<string, unknown>> = [];
-      const failed: Array<{ id: string; error: string }> = [];
-      const BATCH_SIZE = 8;
-
-      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
-        const chunk = ids.slice(i, i + BATCH_SIZE);
-        const settled = await Promise.allSettled(
-          chunk.map((id) => fetchEmailDetail(id))
-        );
-        settled.forEach((res, idx) => {
-          const reqId = chunk[idx];
-          if (res.status === "fulfilled") {
-            const { htmlBody: _ignoredHtml, body, ...restDetail } = res.value;
-            void _ignoredHtml;
-            const trimmedBody =
-              body.length > maxBodyChars
-                ? `${body.slice(0, maxBodyChars)}\n...(truncated)`
-                : body;
-            emails.push({ ...restDetail, body: trimmedBody });
-          } else {
-            failed.push({
-              id: reqId,
-              error:
-                res.reason instanceof Error
-                  ? res.reason.message
-                  : String(res.reason ?? "Failed to read message"),
-            });
-          }
-        });
-      }
-
-      printJson({ emails, failed, requested: ids.length });
+      const options = parseReadBatchArgs(rest);
+      const result = await readEmailBatch(options);
+      printJson(result);
       process.exit(0);
     }
 
@@ -336,8 +380,26 @@ async function main(): Promise<void> {
   process.exit(1);
 }
 
-main().catch((err) => {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${JSON.stringify({ ok: false, error: message })}\n`);
-  process.exit(1);
-});
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(process.argv[1]) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return (
+      path.resolve(process.argv[1]) ===
+      path.resolve(fileURLToPath(import.meta.url))
+    );
+  }
+})();
+
+if (isMain) {
+  loadLocalEnv();
+  main().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+    process.exit(1);
+  });
+}
