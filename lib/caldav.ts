@@ -458,8 +458,12 @@ export async function fetchLiveReminders(): Promise<ReminderTask[]> {
   return await getSyncedReminders({ throwOnError: true });
 }
 
-export async function markAppleReminderComplete(taskUid: string, isCompleted: boolean = true, _title?: string): Promise<void> {
-  await updateSyncedReminderStatus(taskUid, isCompleted);
+export async function markAppleReminderComplete(
+  taskUid: string,
+  isCompleted: boolean = true,
+  _title?: string
+): Promise<boolean> {
+  return await updateSyncedReminderStatus(taskUid, isCompleted);
 }
 
 function toUtcIcsTimestamp(iso: string): string {

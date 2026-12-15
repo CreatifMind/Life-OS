@@ -166,6 +166,37 @@ export async function readEmailBatch(options: ReadBatchOptions): Promise<ReadBat
   return { emails, failed, requested: ids.length };
 }
 
+export interface CompleteReminderResult {
+  ok: true;
+  uid: string;
+}
+
+export function parseCompleteReminderArgs(args: string[]): { uid: string } {
+  const rawUid =
+    getFlag(args, "--uid") ??
+    (args[0] && !args[0].startsWith("--") ? args[0] : undefined);
+  const uid = rawUid?.trim();
+  if (!uid) {
+    throw new Error("Usage: reminders complete --uid <uid>");
+  }
+  return { uid };
+}
+
+export async function completeReminder(
+  uid: string
+): Promise<CompleteReminderResult> {
+  const trimmedUid = uid.trim();
+  if (!trimmedUid) {
+    throw new Error("Usage: reminders complete --uid <uid>");
+  }
+  const { markAppleReminderComplete } = await import("../lib/caldav");
+  const updated = await markAppleReminderComplete(trimmedUid, true);
+  if (!updated) {
+    throw new Error(`Reminder not found for uid "${trimmedUid}"`);
+  }
+  return { ok: true, uid: trimmedUid };
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const [group, sub, ...rest] = args;
@@ -186,7 +217,6 @@ async function main(): Promise<void> {
     createAppleCalendarEvent,
     fetchLiveCalendarEventsWithStatus,
     fetchLiveReminders,
-    markAppleReminderComplete,
   } = await import("../lib/caldav");
   const {
     addAssistantRule,
@@ -343,12 +373,9 @@ async function main(): Promise<void> {
     }
 
     if (sub === "complete") {
-      const uid = getFlag(rest, "--uid") ?? (rest[0] && !rest[0].startsWith("--") ? rest[0] : undefined);
-      if (!uid) {
-        throw new Error("Usage: reminders complete --uid <uid>");
-      }
-      await markAppleReminderComplete(uid, true);
-      printJson({ ok: true, uid });
+      const { uid } = parseCompleteReminderArgs(rest);
+      const result = await completeReminder(uid);
+      printJson(result);
       process.exit(0);
     }
   }
