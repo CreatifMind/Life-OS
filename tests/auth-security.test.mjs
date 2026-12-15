@@ -34,6 +34,9 @@ registerHooks({
     if (specifier === '@/lib/gemini') {
       return { url: 'test-stub://gemini', shortCircuit: true };
     }
+    if (specifier === '@/lib/types') {
+      return { url: 'test-stub://types', shortCircuit: true };
+    }
     if (specifier === 'next/server') {
       return {
         url: 'test-stub://next-server',
@@ -65,6 +68,19 @@ registerHooks({
           export async function saveAppSetting(key, val) { globalThis.__testAppSettings.set(key, val); }
           export async function saveBriefingToDb() {}
           export async function logSyncAudit() {}
+          export async function saveSyncedReminders() {}
+          export async function getSyncedReminders() { return []; }
+          export async function getPendingReminders() { return []; }
+          export async function clearPendingReminders() {}
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === 'test-stub://types') {
+      return {
+        format: 'module',
+        source: `
+          export const ReminderTask = undefined;
         `,
         shortCircuit: true,
       };
@@ -122,6 +138,7 @@ const { middleware } = await import('../middleware.ts');
 const googleUrlRoute = await import('../app/api/auth/google/url/route.ts');
 const googleCallbackRoute = await import('../app/api/auth/callback/google/route.ts');
 const cronBriefingRoute = await import('../app/api/cron/briefing/route.ts');
+const remindersSyncRoute = await import('../app/api/reminders/sync/route.ts');
 
 const originalEnv = { ...process.env };
 const originalFetch = globalThis.fetch;
@@ -344,4 +361,130 @@ test('/api/cron/briefing fails closed in production when cron secrets are unset 
   );
   assert.equal(getValidSecret.status, 200);
   assert.equal(cronBriefingRuns, 2);
+});
+
+test('/api/reminders/sync allows valid dashboard sessions without SYNC_SECRET and validates secrets consistently', async () => {
+  process.env.NODE_ENV = 'production';
+  delete process.env.SYNC_SECRET;
+  process.env.DASHBOARD_PASSWORD = 'dashboard-pass';
+
+  const validSession = await auth.createSessionToken('dashboard-pass');
+
+  // Unauthenticated GET & POST fail closed when SYNC_SECRET is unset
+  const getUnauth = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync')
+  );
+  assert.equal(getUnauth.status, 401);
+
+  const postUnauth = await remindersSyncRoute.POST(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reminders: [] }),
+    })
+  );
+  assert.equal(postUnauth.status, 401);
+
+  // Valid dashboard session works on GET & POST even when SYNC_SECRET is not configured
+  const getWithSession = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { cookie: `${auth.COOKIE_NAME}=${validSession}` },
+    })
+  );
+  assert.equal(getWithSession.status, 200);
+
+  const postWithSession = await remindersSyncRoute.POST(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: `${auth.COOKIE_NAME}=${validSession}`,
+      },
+      body: JSON.stringify({ reminders: [] }),
+    })
+  );
+  assert.equal(postWithSession.status, 200);
+
+  // Whitespace-only SYNC_SECRET must not match whitespace credentials
+  process.env.SYNC_SECRET = '   ';
+  const getWhitespaceBearer = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { authorization: 'Bearer    ' },
+    })
+  );
+  assert.equal(getWhitespaceBearer.status, 401);
+
+  const getWhitespaceHeader = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { 'x-sync-secret': '   ' },
+    })
+  );
+  assert.equal(getWhitespaceHeader.status, 401);
+
+  const getWhitespaceQuery = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync?secret=%20%20%20')
+  );
+  assert.equal(getWhitespaceQuery.status, 401);
+
+  // Valid dashboard session still works with whitespace-only SYNC_SECRET
+  const getSessionWithWhitespaceSecret = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { cookie: `${auth.COOKIE_NAME}=${validSession}` },
+    })
+  );
+  assert.equal(getSessionWithWhitespaceSecret.status, 200);
+
+  // Non-production with DASHBOARD_PASSWORD configured still requires auth
+  process.env.NODE_ENV = 'development';
+  delete process.env.SYNC_SECRET;
+  const devUnauthWithDashPass = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync')
+  );
+  assert.equal(devUnauthWithDashPass.status, 401);
+
+  // Non-production with NO auth config allows local development requests; production fails closed
+  delete process.env.DASHBOARD_PASSWORD;
+  const devNoAuthConfig = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync')
+  );
+  assert.equal(devNoAuthConfig.status, 200);
+
+  process.env.NODE_ENV = 'production';
+  const prodNoAuthConfig = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync')
+  );
+  assert.equal(prodNoAuthConfig.status, 401);
+
+  // Configured SYNC_SECRET (trimmed) accepts Bearer, query, and x-sync-secret and rejects wrong values
+  process.env.SYNC_SECRET = '  sync-secret-value  ';
+  const getWrongSecret = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { authorization: 'Bearer wrong' },
+    })
+  );
+  assert.equal(getWrongSecret.status, 401);
+
+  const getBearerSecret = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      headers: { authorization: 'Bearer sync-secret-value' },
+    })
+  );
+  assert.equal(getBearerSecret.status, 200);
+
+  const getQuerySecret = await remindersSyncRoute.GET(
+    new NextRequest('https://app.example.com/api/reminders/sync?secret=sync-secret-value')
+  );
+  assert.equal(getQuerySecret.status, 200);
+
+  const postHeaderSecret = await remindersSyncRoute.POST(
+    new NextRequest('https://app.example.com/api/reminders/sync', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-sync-secret': 'sync-secret-value',
+      },
+      body: JSON.stringify({ reminders: [] }),
+    })
+  );
+  assert.equal(postHeaderSecret.status, 200);
 });

@@ -1,38 +1,41 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { saveSyncedReminders, getSyncedReminders, getPendingReminders, clearPendingReminders } from '@/lib/db';
 import { ReminderTask } from '@/lib/types';
-import { COOKIE_NAME, verifySessionToken } from '@/lib/auth';
+import { COOKIE_NAME, timingSafeStringEqual, verifySessionToken } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 export const maxDuration = 30;
 
-async function isAuthorizedSyncRequest(req: NextRequest): Promise<boolean> {
-  const syncSecret = process.env.SYNC_SECRET;
-  if (!syncSecret) {
-    return process.env.NODE_ENV !== 'production';
-  }
+async function hasValidSyncSecret(req: NextRequest): Promise<boolean> {
+  const syncSecret = process.env.SYNC_SECRET?.trim();
+  if (!syncSecret) return false;
 
-  const authHeader = req.headers.get('authorization');
-  const querySecret = req.nextUrl.searchParams.get('secret');
-  const headerSecret = req.headers.get('x-sync-secret');
+  const authHeader = req.headers.get('authorization') || '';
+  const querySecret = req.nextUrl.searchParams.get('secret') || '';
+  const headerSecret = req.headers.get('x-sync-secret') || '';
 
-  if (
-    authHeader === `Bearer ${syncSecret}` ||
-    querySecret === syncSecret ||
-    headerSecret === syncSecret
-  ) {
-    return true;
-  }
+  return (
+    (Boolean(authHeader) && (await timingSafeStringEqual(authHeader, `Bearer ${syncSecret}`))) ||
+    (Boolean(querySecret) && (await timingSafeStringEqual(querySecret, syncSecret))) ||
+    (Boolean(headerSecret) && (await timingSafeStringEqual(headerSecret, syncSecret)))
+  );
+}
 
-  // Also allow authenticated dashboard sessions
+async function hasValidDashboardSession(req: NextRequest): Promise<boolean> {
   const dashPass = process.env.DASHBOARD_PASSWORD;
-  if (dashPass) {
-    const cookie = req.cookies.get(COOKIE_NAME)?.value;
-    if (await verifySessionToken(cookie, dashPass)) return true;
-  }
+  if (!dashPass?.trim()) return false;
+  return verifySessionToken(req.cookies.get(COOKIE_NAME)?.value, dashPass);
+}
 
-  return false;
+async function isAuthorizedSyncRequest(req: NextRequest): Promise<boolean> {
+  if (await hasValidSyncSecret(req)) return true;
+  if (await hasValidDashboardSession(req)) return true;
+
+  const hasAnyAuthConfig = Boolean(
+    process.env.SYNC_SECRET?.trim() || process.env.DASHBOARD_PASSWORD?.trim()
+  );
+  return !hasAnyAuthConfig && process.env.NODE_ENV !== 'production';
 }
 
 function generateTaskUid(title: string, listName: string): string {
