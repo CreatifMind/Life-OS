@@ -14,6 +14,8 @@ const mockState = {
   rules: [],
   aiOutput: { reply: 'Done', actions: [] },
   addPendingReminderCalls: [],
+  completeReminderCalls: [],
+  completeReminderResult: null,
   updateEventCalls: [],
   deleteByUidCalls: [],
   deleteByTitleCalls: [],
@@ -161,8 +163,19 @@ registerHooks({
               replaceTitle: input.replaceTitle,
             };
           }
-          export async function completeSyncedReminderByTitle() {
-            return true;
+          export async function completeSyncedReminderByTitleDetailed(title, options) {
+            const s = globalThis.__assistantChatMock;
+            s.completeReminderCalls.push({ title, options });
+            if (s.completeReminderResult) {
+              return typeof s.completeReminderResult === 'function'
+                ? s.completeReminderResult(title, options)
+                : s.completeReminderResult;
+            }
+            return { status: 'completed', matchedTitle: title, matchedBy: 'exact' };
+          }
+          export async function completeSyncedReminderByTitle(title, options) {
+            const res = await completeSyncedReminderByTitleDetailed(title, options);
+            return res.status === 'completed';
           }
           export async function getAssistantRules() {
             return globalThis.__assistantChatMock.rules;
@@ -188,6 +201,8 @@ function resetMockState() {
   mockState.rules = [];
   mockState.aiOutput = { reply: 'Done', actions: [] };
   mockState.addPendingReminderCalls = [];
+  mockState.completeReminderCalls = [];
+  mockState.completeReminderResult = null;
   mockState.updateEventCalls = [];
   mockState.deleteByUidCalls = [];
   mockState.deleteByTitleCalls = [];
@@ -499,4 +514,120 @@ test('UPDATE_REMINDER does not hijack a wrong-date calendar event when existingD
   // Must NOT touch the Dec 15 calendar event
   assert.equal(mockState.updateEventCalls.length, 0);
   assert.equal(mockState.addPendingReminderCalls.length, 1);
+});
+
+test('COMPLETE_REMINDER asks for clarification and does not mutate when multiple open reminders match', async () => {
+  mockState.completeReminderResult = {
+    status: 'ambiguous',
+    matchCount: 2,
+    matches: [
+      { title: 'Submit Q4 report', listName: 'Work' },
+      { title: 'Review Q4 report', listName: 'Work' },
+    ],
+  };
+
+  mockState.aiOutput = {
+    reply: 'Done! I marked your Q4 report reminder as completed.',
+    actions: [
+      {
+        type: 'COMPLETE_REMINDER',
+        existingTitle: 'Q4 report',
+      },
+    ],
+  };
+
+  const res = await chatRoute.POST(makeChatRequest('Complete my Q4 report reminder'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+
+  assert.equal(body.success, true);
+  assert.equal(body.mutatedReminders, false);
+  assert.equal(mockState.completeReminderCalls.length, 1);
+  assert.deepEqual(mockState.completeReminderCalls[0], {
+    title: 'Q4 report',
+    options: { listName: undefined },
+  });
+  assert.equal(body.actionResults.length, 1);
+  assert.equal(body.actionResults[0].status, 'skipped');
+  assert.match(body.actionResults[0].label, /Multiple open reminders match "Q4 report"/);
+  assert.doesNotMatch(body.reply, /Done! I marked/i);
+  assert.match(body.reply, /Multiple open reminders match "Q4 report"/);
+  assert.match(body.reply, /"Submit Q4 report"/);
+  assert.match(body.reply, /"Review Q4 report"/);
+  assert.match(body.reply, /Which one would you like me to complete\?/);
+});
+
+test('COMPLETE_REMINDER includes list names when ambiguous reminders share identical titles and passes listName on disambiguation', async () => {
+  mockState.completeReminderResult = {
+    status: 'ambiguous',
+    matchCount: 2,
+    matches: [
+      { title: 'Call John', listName: 'Work' },
+      { title: 'Call John', listName: 'Personal' },
+    ],
+  };
+
+  mockState.aiOutput = {
+    reply: 'Marked Call John done.',
+    actions: [{ type: 'COMPLETE_REMINDER', existingTitle: 'Call John' }],
+  };
+
+  const ambigRes = await chatRoute.POST(makeChatRequest('Complete Call John'));
+  assert.equal(ambigRes.status, 200);
+  const ambigBody = await ambigRes.json();
+  assert.equal(ambigBody.mutatedReminders, false);
+  assert.match(ambigBody.reply, /"Call John" \(Work\)/);
+  assert.match(ambigBody.reply, /"Call John" \(Personal\)/);
+
+  // Follow-up with listName disambiguation succeeds
+  mockState.completeReminderCalls = [];
+  mockState.completeReminderResult = {
+    status: 'completed',
+    matchedTitle: 'Call John',
+    matchedBy: 'exact',
+  };
+  mockState.aiOutput = {
+    reply: 'Completed Call John in Work.',
+    actions: [{ type: 'COMPLETE_REMINDER', existingTitle: 'Call John', listName: 'Work' }],
+  };
+
+  const okRes = await chatRoute.POST(makeChatRequest('The one in Work'));
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.mutatedReminders, true);
+  assert.deepEqual(mockState.completeReminderCalls[0], {
+    title: 'Call John',
+    options: { listName: 'Work' },
+  });
+  assert.equal(okBody.actionResults[0].status, 'success');
+  assert.equal(okBody.actionResults[0].label, 'Completed "Call John"');
+});
+
+test('COMPLETE_REMINDER appends clarification when paired with another succeeded action', async () => {
+  mockState.completeReminderResult = {
+    status: 'ambiguous',
+    matchCount: 2,
+    matches: [
+      { title: 'Pay electricity bill', listName: 'Home' },
+      { title: 'Pay water bill', listName: 'Home' },
+    ],
+  };
+
+  mockState.aiOutput = {
+    reply: 'Added Buy eggs and handled your bill reminder.',
+    actions: [
+      { type: 'ADD_REMINDER', title: 'Buy eggs', listName: 'Groceries' },
+      { type: 'COMPLETE_REMINDER', existingTitle: 'Pay' },
+    ],
+  };
+
+  const res = await chatRoute.POST(makeChatRequest('Add Buy eggs and complete Pay'));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.createdReminders.length, 1);
+  assert.equal(body.mutatedReminders, false);
+  assert.match(body.reply, /Added Buy eggs/);
+  assert.match(body.reply, /Multiple open reminders match "Pay"/);
+  assert.match(body.reply, /"Pay electricity bill"/);
+  assert.match(body.reply, /"Pay water bill"/);
 });
