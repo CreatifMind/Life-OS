@@ -203,7 +203,7 @@ function titlesMatchLoose(candidate: string, needle: string): boolean {
 async function removeMatchingPendingReminders(criteria: {
   uids?: Iterable<string>;
   exactTitles?: Iterable<string>;
-  looseTitleNeedle?: string;
+  listName?: string;
 }): Promise<number> {
   const pending = await getPendingReminders({ throwOnError: true });
   if (pending.length === 0) return 0;
@@ -223,7 +223,7 @@ async function removeMatchingPendingReminders(criteria: {
     }
   }
 
-  const needle = normalizeReminderTitle(criteria.looseTitleNeedle);
+  const targetList = normalizeReminderTitle(criteria.listName);
 
   const remaining = pending.filter(p => {
     const pUid = p?.uid ? String(p.uid) : '';
@@ -234,14 +234,13 @@ async function removeMatchingPendingReminders(criteria: {
 
     const pTitle = normalizeReminderTitle(p?.title);
     const pReplaceTitle = normalizeReminderTitle(p?.replaceTitle);
+    const pList = normalizeReminderTitle(p?.listName);
+    const listMatches = !targetList || !pList || pList === targetList;
     if (
-      (pTitle && exactTitleSet.has(pTitle)) ||
-      (pReplaceTitle && exactTitleSet.has(pReplaceTitle))
+      listMatches &&
+      ((pTitle && exactTitleSet.has(pTitle)) ||
+        (pReplaceTitle && exactTitleSet.has(pReplaceTitle)))
     ) {
-      return false;
-    }
-
-    if (needle && (titlesMatchLoose(pTitle, needle) || titlesMatchLoose(pReplaceTitle, needle))) {
       return false;
     }
 
@@ -389,35 +388,162 @@ export async function updateSyncedReminderStatus(
   return result.status === 'updated';
 }
 
-export async function completeSyncedReminderByTitle(matchTitle: string): Promise<boolean> {
+export type ReminderCompleteMatch = {
+  title: string;
+  listName?: string;
+  dueDate?: string;
+};
+
+export type ReminderCompleteByTitleResult =
+  | { status: 'completed'; task?: any; matchedTitle: string; matchedBy: 'exact' | 'partial' }
+  | { status: 'ambiguous'; matchCount: number; matches: ReminderCompleteMatch[] }
+  | { status: 'not_found' };
+
+export async function completeSyncedReminderByTitleDetailed(
+  matchTitle: string,
+  options?: { listName?: string }
+): Promise<ReminderCompleteByTitleResult> {
   const needle = normalizeReminderTitle(matchTitle);
-  if (!needle) return false;
-  const existing = await getSyncedReminders({ throwOnError: true });
-  let matched = false;
-  const matchedUids = new Set<string>();
-  const matchedTitles = new Set<string>();
-  const nowIso = new Date().toISOString();
-  const updated = existing.map(r => {
-    const t = normalizeReminderTitle(r.title);
-    if (!r.isCompleted && titlesMatchLoose(t, needle)) {
-      matched = true;
-      if (r.uid) matchedUids.add(String(r.uid));
-      if (r.id) matchedUids.add(String(r.id));
-      matchedTitles.add(t);
-      if (r.replaceTitle) matchedTitles.add(String(r.replaceTitle));
-      return { ...r, isCompleted: true, completedAt: nowIso };
-    }
-    return r;
-  });
-  if (matched) {
-    await saveSyncedReminders(updated);
+  if (!needle) return { status: 'not_found' };
+
+  const [existing, pending] = await Promise.all([
+    getSyncedReminders({ throwOnError: true }),
+    getPendingReminders({ throwOnError: true }),
+  ]);
+
+  type Candidate = {
+    source: 'synced' | 'pending';
+    index: number;
+    item: any;
+    normalizedTitle: string;
+    normalizedList: string;
+  };
+
+  const openSynced: Candidate[] = [];
+  const syncedOpenUids = new Set<string>();
+  const syncedOpenTitleLists = new Set<string>();
+  const syncedOpenUntaggedTitles = new Set<string>();
+
+  for (let index = 0; index < existing.length; index++) {
+    const item = existing[index];
+    if (!item || item.isCompleted) continue;
+    const normalizedTitle = normalizeReminderTitle(item.title);
+    if (!normalizedTitle) continue;
+    const normalizedList = normalizeReminderTitle(item.listName);
+
+    openSynced.push({ source: 'synced', index, item, normalizedTitle, normalizedList });
+    if (item.uid) syncedOpenUids.add(String(item.uid));
+    if (item.id) syncedOpenUids.add(String(item.id));
+    syncedOpenTitleLists.add(`${normalizedTitle}\0${normalizedList}`);
+    if (!normalizedList) syncedOpenUntaggedTitles.add(normalizedTitle);
   }
-  const removedPending = await removeMatchingPendingReminders({
-    uids: matchedUids,
-    exactTitles: matchedTitles,
-    looseTitleNeedle: needle,
-  });
-  return matched || removedPending > 0;
+
+  const openPendingOnly: Candidate[] = [];
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index];
+    if (!item || item.isCompleted) continue;
+    const normalizedTitle = normalizeReminderTitle(item.title);
+    if (!normalizedTitle) continue;
+    const normalizedList = normalizeReminderTitle(item.listName);
+
+    const pUid = item.uid ? String(item.uid) : '';
+    const pId = item.id ? String(item.id) : '';
+    if (
+      (pUid && syncedOpenUids.has(pUid)) ||
+      (pId && syncedOpenUids.has(pId)) ||
+      syncedOpenTitleLists.has(`${normalizedTitle}\0${normalizedList}`) ||
+      (!normalizedList && openSynced.some(c => c.normalizedTitle === normalizedTitle)) ||
+      syncedOpenUntaggedTitles.has(normalizedTitle)
+    ) {
+      continue;
+    }
+
+    openPendingOnly.push({ source: 'pending', index, item, normalizedTitle, normalizedList });
+  }
+
+  const candidates = [...openSynced, ...openPendingOnly];
+  const requestedList = normalizeReminderTitle(options?.listName);
+
+  const narrowByList = (list: Candidate[]): Candidate[] => {
+    if (!requestedList || list.length <= 1) return list;
+    const inList = list.filter(c => c.normalizedList === requestedList);
+    return inList.length > 0 ? inList : list;
+  };
+
+  let matchedBy: 'exact' | 'partial' = 'exact';
+  let matches = narrowByList(candidates.filter(c => c.normalizedTitle === needle));
+
+  if (matches.length === 0) {
+    matchedBy = 'partial';
+    matches = narrowByList(
+      candidates.filter(c => titlesMatchLoose(c.normalizedTitle, needle))
+    );
+  }
+
+  if (matches.length === 0) {
+    return { status: 'not_found' };
+  }
+
+  if (matches.length > 1) {
+    return {
+      status: 'ambiguous',
+      matchCount: matches.length,
+      matches: matches.map(m => ({
+        title: String(m.item.title || '').trim(),
+        listName: m.item.listName ? String(m.item.listName).trim() : undefined,
+        dueDate: m.item.dueDate ? String(m.item.dueDate) : undefined,
+      })),
+    };
+  }
+
+  const winner = matches[0];
+  const matchedTitle = String(winner.item.title || '').trim();
+
+  if (winner.source === 'synced') {
+    const nowIso = new Date().toISOString();
+    const updated = existing.map((r, index) =>
+      index === winner.index ? { ...r, isCompleted: true, completedAt: nowIso } : r
+    );
+    await saveSyncedReminders(updated);
+
+    const matchedUids = new Set<string>();
+    const matchedTitles = new Set<string>();
+    if (winner.item.uid) matchedUids.add(String(winner.item.uid));
+    if (winner.item.id) matchedUids.add(String(winner.item.id));
+    if (winner.item.title) matchedTitles.add(String(winner.item.title));
+    if (winner.item.replaceTitle) matchedTitles.add(String(winner.item.replaceTitle));
+
+    await removeMatchingPendingReminders({
+      uids: matchedUids,
+      exactTitles: matchedTitles,
+      listName: winner.item.listName ? String(winner.item.listName) : undefined,
+    });
+
+    return {
+      status: 'completed',
+      task: updated[winner.index],
+      matchedTitle,
+      matchedBy,
+    };
+  }
+
+  const remainingPending = pending.filter((_, index) => index !== winner.index);
+  await saveAppSetting('PENDING_REMINDERS', JSON.stringify(remainingPending));
+
+  return {
+    status: 'completed',
+    task: winner.item,
+    matchedTitle,
+    matchedBy,
+  };
+}
+
+export async function completeSyncedReminderByTitle(
+  matchTitle: string,
+  options?: { listName?: string }
+): Promise<boolean> {
+  const result = await completeSyncedReminderByTitleDetailed(matchTitle, options);
+  return result.status === 'completed';
 }
 
 export async function getPendingReminders(options?: { throwOnError?: boolean }): Promise<any[]> {

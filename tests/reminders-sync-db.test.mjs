@@ -396,3 +396,123 @@ test('scripts/init-db.mjs defines CREATE TABLE IF NOT EXISTS app_settings', () =
   assert.match(source, /value\s+TEXT\s+NOT NULL/i);
   assert.match(source, /updated_at\s+TIMESTAMPTZ/i);
 });
+
+test('completeSyncedReminderByTitleDetailed prefers exact open match and leaves partial matches & pending items untouched', async () => {
+  await db.saveSyncedReminders([
+    { id: 'r-done', uid: 'r-done', title: 'Pay rent', listName: 'Home', isCompleted: true },
+    { id: 'r-exact', uid: 'r-exact', title: 'Pay rent', listName: 'Home', isCompleted: false },
+    { id: 'r-partial', uid: 'r-partial', title: 'Pay rent deposit', listName: 'Home', isCompleted: false },
+  ]);
+  await db.saveAppSetting(
+    'PENDING_REMINDERS',
+    JSON.stringify([
+      { id: 'r-partial', uid: 'r-partial', title: 'Pay rent deposit', listName: 'Home', isCompleted: false },
+    ])
+  );
+
+  const result = await db.completeSyncedReminderByTitleDetailed('Pay rent');
+  assert.equal(result.status, 'completed');
+  assert.equal(result.matchedBy, 'exact');
+  assert.equal(result.matchedTitle, 'Pay rent');
+
+  const synced = await db.getSyncedReminders();
+  assert.equal(synced.find(r => r.uid === 'r-exact')?.isCompleted, true);
+  assert.equal(synced.find(r => r.uid === 'r-partial')?.isCompleted, false);
+
+  const pending = await db.getPendingReminders();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].uid, 'r-partial');
+});
+
+test('completeSyncedReminderByTitleDetailed refuses to complete anything when multiple open reminders match', async () => {
+  await db.saveSyncedReminders([
+    { id: 'r-1', uid: 'r-1', title: 'Submit Q4 report', listName: 'Work', isCompleted: false },
+    { id: 'r-2', uid: 'r-2', title: 'Review Q4 report', listName: 'Work', isCompleted: false },
+  ]);
+  await db.saveAppSetting(
+    'PENDING_REMINDERS',
+    JSON.stringify([
+      { id: 'r-2', uid: 'r-2', title: 'Review Q4 report', listName: 'Work', isCompleted: false },
+    ])
+  );
+
+  const detailed = await db.completeSyncedReminderByTitleDetailed('Q4 report');
+  assert.equal(detailed.status, 'ambiguous');
+  assert.equal(detailed.matchCount, 2);
+  assert.deepEqual(
+    detailed.matches.map(m => m.title),
+    ['Submit Q4 report', 'Review Q4 report']
+  );
+
+  const boolResult = await db.completeSyncedReminderByTitle('Q4 report');
+  assert.equal(boolResult, false);
+
+  const synced = await db.getSyncedReminders();
+  assert.equal(synced.every(r => !r.isCompleted), true, 'No reminder may be completed on ambiguous match');
+  const pending = await db.getPendingReminders();
+  assert.equal(pending.length, 1, 'Pending reminders must remain untouched on ambiguous match');
+});
+
+test('completeSyncedReminderByTitleDetailed refuses duplicate exact titles unless disambiguated by listName', async () => {
+  await db.saveSyncedReminders([
+    { id: 'r-work', uid: 'r-work', title: 'Call John', listName: 'Work', isCompleted: false },
+    { id: 'r-personal', uid: 'r-personal', title: 'Call John', listName: 'Personal', isCompleted: false },
+  ]);
+  await db.saveAppSetting(
+    'PENDING_REMINDERS',
+    JSON.stringify([
+      { id: 'r-personal', uid: 'r-personal', title: 'Call John', listName: 'Personal', isCompleted: false },
+    ])
+  );
+
+  const ambiguous = await db.completeSyncedReminderByTitleDetailed('Call John');
+  assert.equal(ambiguous.status, 'ambiguous');
+  assert.equal(ambiguous.matchCount, 2);
+
+  const disambiguated = await db.completeSyncedReminderByTitleDetailed('Call John', { listName: 'Work' });
+  assert.equal(disambiguated.status, 'completed');
+  assert.equal(disambiguated.matchedBy, 'exact');
+  assert.equal(disambiguated.task?.uid, 'r-work');
+
+  const synced = await db.getSyncedReminders();
+  assert.equal(synced.find(r => r.uid === 'r-work')?.isCompleted, true);
+  assert.equal(synced.find(r => r.uid === 'r-personal')?.isCompleted, false);
+
+  const pending = await db.getPendingReminders();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].uid, 'r-personal');
+});
+
+test('completeSyncedReminderByTitleDetailed completes unique partial match, deduplicates mirrored pending reminders, and handles pending-only reminders safely', async () => {
+  // 1) Mirrored pending reminder added via addPendingReminder is treated as a single reminder, not ambiguous
+  const added = await db.addPendingReminder({ title: 'Renew passport', listName: 'Errands' });
+  const mirroredRes = await db.completeSyncedReminderByTitleDetailed('passport');
+  assert.equal(mirroredRes.status, 'completed');
+  assert.equal(mirroredRes.matchedBy, 'partial');
+  assert.equal(mirroredRes.matchedTitle, 'Renew passport');
+  assert.equal((await db.getSyncedReminders()).find(r => r.uid === added.uid)?.isCompleted, true);
+  assert.equal((await db.getPendingReminders()).length, 0);
+
+  // 2) Pending-only reminders still prefer exact match and refuse ambiguity
+  await db.saveSyncedReminders([]);
+  await db.saveAppSetting(
+    'PENDING_REMINDERS',
+    JSON.stringify([
+      { id: 'p-1', uid: 'p-1', title: 'Walk dog', listName: 'Home', isCompleted: false },
+      { id: 'p-2', uid: 'p-2', title: 'Walk dog in park', listName: 'Home', isCompleted: false },
+    ])
+  );
+
+  const pendingAmbig = await db.completeSyncedReminderByTitleDetailed('Walk');
+  assert.equal(pendingAmbig.status, 'ambiguous');
+  assert.equal(pendingAmbig.matchCount, 2);
+  assert.equal((await db.getPendingReminders()).length, 2);
+
+  const pendingExact = await db.completeSyncedReminderByTitleDetailed('Walk dog');
+  assert.equal(pendingExact.status, 'completed');
+  assert.equal(pendingExact.matchedBy, 'exact');
+  assert.equal(pendingExact.matchedTitle, 'Walk dog');
+  const remainingPending = await db.getPendingReminders();
+  assert.equal(remainingPending.length, 1);
+  assert.equal(remainingPending[0].uid, 'p-2');
+});

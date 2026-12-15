@@ -11,7 +11,7 @@ import { fetchRecentEmails } from '@/lib/gmail';
 import { callGeminiJson } from '@/lib/gemini';
 import {
   addPendingReminder,
-  completeSyncedReminderByTitle,
+  completeSyncedReminderByTitleDetailed,
   getAssistantRules,
   addAssistantRule,
 } from '@/lib/db';
@@ -178,7 +178,7 @@ Supported action objects inside "actions":
 5. UPDATE_REMINDER (change title, due date/time, clear due date, or notes of existing task):
    { "type": "UPDATE_REMINDER", "existingTitle": "Exact Existing Task Title", "newTitle": "Updated Title", "dueDate": "YYYY-MM-DDTHH:mm:ss${activeOffset} or empty", "clearDueDate": false, "notes": "" }
 6. COMPLETE_REMINDER:
-   { "type": "COMPLETE_REMINDER", "existingTitle": "Exact Existing Task Title" }
+   { "type": "COMPLETE_REMINDER", "existingTitle": "Exact Existing Task Title", "listName": "Optional list name if duplicate titles exist" }
 7. SAVE_RULE:
    { "type": "SAVE_RULE", "rule": "Concise permanent preference rule" }
 
@@ -192,7 +192,8 @@ Supported action objects inside "actions":
    - "Work": meetings, client calls, interviews, syncs, presentations, work trips/conferences/expos/trade fairs, or explicitly Work.
    - "Personal": sports/fitness, social plans & meals (dinner, lunch, drinks, movie, hangout, date, family, friends), errands, medical, personal vacations/birthdays.
    - Never carry over "Work" from an earlier conversation turn for a personal plan unless explicitly told it is Work.
-6. NEVER fabricate dates, events, tasks, or emails not listed below.
+6. AMBIGUOUS REMINDER COMPLETION: When completing a reminder, always pass the exact OPEN reminder title in "existingTitle" (and "listName" if duplicate titles exist across lists). If multiple OPEN reminders match what ${USER_NAME} asked to complete, do NOT guess — set "actions": [] and ask ${USER_NAME} which one they meant, listing the matching reminders.
+7. NEVER fabricate dates, events, tasks, or emails not listed below.
 
 === PERSISTENT USER RULES & PREFERENCES ===
 ${assistantRules.length === 0 ? '(None)' : assistantRules.map(r => `- ${r}`).join('\n')}
@@ -252,6 +253,7 @@ ${USER_NAME} asks: "${message}"
     const createdReminders: ReminderTask[] = [];
     const createdEvents: CalendarEvent[] = [];
     const actionResults: AssistantActionReceipt[] = [];
+    const clarifications: string[] = [];
     let mutatedReminders = false;
     let mutatedCalendar = false;
 
@@ -465,11 +467,32 @@ ${USER_NAME} asks: "${message}"
       if (type === 'COMPLETE_REMINDER') {
         const targetTitle = String(action.existingTitle || action.title || '').trim();
         if (!targetTitle) continue;
+        const targetListName = parseOptionalString(action.listName);
         try {
-          const ok = await completeSyncedReminderByTitle(targetTitle);
-          if (ok) {
+          const result = await completeSyncedReminderByTitleDetailed(targetTitle, {
+            listName: targetListName,
+          });
+          if (result.status === 'completed') {
             mutatedReminders = true;
-            actionResults.push({ status: 'success', label: `Completed "${targetTitle}"` });
+            actionResults.push({
+              status: 'success',
+              label: `Completed "${result.matchedTitle || targetTitle}"`,
+            });
+          } else if (result.status === 'ambiguous') {
+            const hasDuplicateTitles =
+              new Set(result.matches.map(m => m.title.trim().toLowerCase())).size < result.matches.length;
+            const formattedChoices = result.matches.map(m =>
+              hasDuplicateTitles && m.listName ? `"${m.title}" (${m.listName})` : `"${m.title}"`
+            );
+            const bullets = formattedChoices.map(c => `• ${c}`).join('\n');
+            clarifications.push(
+              `Multiple open reminders match "${targetTitle}":\n${bullets}\nWhich one would you like me to complete?`
+            );
+            actionResults.push({
+              status: 'skipped',
+              label: `Multiple open reminders match "${targetTitle}"`,
+              detail: `Found ${result.matchCount} matches (${formattedChoices.join(', ')}). Clarify which one you meant.`,
+            });
           } else {
             actionResults.push({
               status: 'skipped',
@@ -683,6 +706,16 @@ ${USER_NAME} asks: "${message}"
         reply = `I couldn't complete that update:\n${failureSummary}`;
       } else {
         reply = `${reply}\n\nSome actions failed:\n${failureSummary}`;
+      }
+      if (clarifications.length > 0) {
+        reply = `${reply}\n\n${clarifications.join('\n\n')}`;
+      }
+    } else if (clarifications.length > 0) {
+      const clarificationSummary = clarifications.join('\n\n');
+      if (successes.length === 0) {
+        reply = clarificationSummary;
+      } else {
+        reply = `${reply}\n\n${clarificationSummary}`;
       }
     } else if (skipped.length > 0 && successes.length === 0) {
       const skipSummary = skipped.map(s => `• ${s.label}${s.detail ? ` — ${s.detail}` : ''}`).join('\n');
