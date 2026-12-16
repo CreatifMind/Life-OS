@@ -106,6 +106,25 @@ async function initDb() {
     `);
     console.log('✓ Table "app_settings" ready.');
 
+    // 5. Lock down public tables with Row Level Security (default-deny for Supabase Data API)
+    await client.query(`
+      ALTER TABLE public.daily_briefings ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.sync_audit_logs ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.action_proposals ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.app_settings ENABLE ROW LEVEL SECURITY;
+
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+          REVOKE ALL ON public.daily_briefings, public.sync_audit_logs, public.action_proposals, public.app_settings FROM anon;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+          REVOKE ALL ON public.daily_briefings, public.sync_audit_logs, public.action_proposals, public.app_settings FROM authenticated;
+        END IF;
+      END $$;
+    `);
+    console.log('✓ Row Level Security enabled on all public tables.');
+
     console.log('\n🎉 Supabase PostgreSQL Schema successfully initialized!');
   } finally {
     client.release();
